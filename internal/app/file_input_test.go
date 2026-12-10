@@ -168,8 +168,11 @@ func TestGeminiGenerateContentBinaryFile(t *testing.T) {
 				t.Fatalf("HTTP %d, files=%d", w.Code, len(seen.images))
 			}
 			file := seen.images[0]
-			if file.Name != tc.wantName || file.Mime != tc.mime || file.Kind != tc.kind || !bytes.Equal(file.Data, data) || seen.prompt != "Read." {
-				t.Fatalf("Gemini input lost metadata/bytes or changed the text prompt: %#v", file)
+			if file.Name != tc.wantName || file.Mime != tc.mime || file.Kind != tc.kind || !bytes.Equal(file.Data, data) {
+				t.Fatalf("Gemini input lost metadata or bytes: %#v", file)
+			}
+			if seen.prompt != "[User]: Read." {
+				t.Fatalf("Gemini input prompt = %q", seen.prompt)
 			}
 		})
 	}

@@ -257,7 +257,7 @@ func TestCallGeminiConvSendsAllNewToolAndUserMessages(t *testing.T) {
 	if len(turns) != 2 || turns[0] != 0 || turns[1] != 1 {
 		t.Fatalf("expected same upstream conversation, turns=%v", turns)
 	}
-	for _, want := range []string{"result-one", "result-two", "time-context-message", "continue-now", "[Tool result for read_file]"} {
+	for _, want := range []string{"result-one", "result-two", "[User]: time-context-message", "[User]: continue-now", "[Tool result for read_file]"} {
 		if !strings.Contains(prompts[1], want) {
 			t.Errorf("continuation dropped %q: %s", want, prompts[1])
 		}

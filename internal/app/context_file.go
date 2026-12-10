@@ -55,17 +55,20 @@ func contextFilePrompt(latest string, budget int) string {
 	fmt.Fprintf(&b, "Continue from the latest state in the attached `%s`. "+
 		"Treat it as the current conversation and answer the latest user request directly.\n",
 		contextFileName)
-	latest = strings.TrimSpace(latest)
+	userPrompt := formatUserPrompt(strings.TrimSpace(latest))
+	inlineUserPrompt := userPrompt != "" && len(userPrompt) <= latestInlineLimit(budget)
 	switch {
-	case latest == "":
+	case userPrompt == "":
 		fmt.Fprintf(&b, "The latest user request is at the end of `%s`.\n", contextFileName)
-	case len(latest) <= latestInlineLimit(budget):
-		fmt.Fprintf(&b, "\nLatest user request:\n%s\n", latest)
-	default:
+	case !inlineUserPrompt:
 		fmt.Fprintf(&b, "The latest user request is at the end of `%s`; "+
 			"read it from there and answer it directly.\n", contextFileName)
 	}
 	b.WriteString("\nEverything above this line is instruction, not user input.")
+	if inlineUserPrompt {
+		b.WriteString("\n\n")
+		b.WriteString(userPrompt)
+	}
 	return b.String()
 }
 

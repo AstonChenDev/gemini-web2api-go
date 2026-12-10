@@ -66,6 +66,13 @@ func latestUserMessage(messages []map[string]interface{}) string {
 	return ""
 }
 
+func formatUserPrompt(content string) string {
+	if strings.TrimSpace(content) == "" {
+		return content
+	}
+	return "[User]: " + content
+}
+
 func buildPrompt(messages []map[string]interface{}, tools []map[string]interface{},
 	toolChoice interface{}) string {
 	var parts []string
@@ -125,6 +132,8 @@ func buildPrompt(messages []map[string]interface{}, tools []map[string]interface
 		switch role {
 		case "system":
 			parts = append(parts, "[System instruction]: "+content)
+		case "user", "":
+			parts = append(parts, formatUserPrompt(content))
 		case "assistant":
 			if tcs, ok := msg["tool_calls"].([]interface{}); ok && len(tcs) > 0 {
 				var tcStrs []string
