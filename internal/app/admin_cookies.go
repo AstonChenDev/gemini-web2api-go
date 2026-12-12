@@ -20,6 +20,7 @@ var keyCookieWants = []string{"SID", "HSID", "SSID", "APISID", "SAPISID",
 // cookieAcctView 是账号的脱敏视图：**不含完整 cookie 值**，只回状态摘要。
 // 凭证没必要从服务端再发回浏览器一次（跟旧 handleAdminCookie 同原则）。
 func cookieAcctView(a CookieAccount) map[string]interface{} {
+	rotation, rotatedAt := rotationStatus(a.ID)
 	names := cookieNames(a.Cookie)
 	nameSet := map[string]bool{}
 	for _, n := range names {
@@ -56,6 +57,8 @@ func cookieAcctView(a CookieAccount) map[string]interface{} {
 		"label":        a.Label,
 		"status":       a.Status,
 		"health":       health,
+		"rotation":     rotation,
+		"rotation_at":  rotatedAt,
 		"note":         a.Note,
 		"created_at":   a.CreatedAt,
 		"last_used_at": a.LastUsedAt,
@@ -116,35 +119,40 @@ func handleAdminCookies(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		logf("[cookies] 新增账号 #%d label=%q authuser=%d", id, strings.TrimSpace(p.Label), p.AuthUser)
-		writeJSON(w, 200, map[string]interface{}{"id": id})
+		writeCookieResult(w, id, map[string]any{"id": id})
 	default:
 		writeJSON(w, 405, map[string]string{"error": "method not allowed"})
 	}
 }
 
-// handleAdminCookieItem — /admin/api/cookies/{id}[/toggle]
-//
-//	DELETE          删除
-//	POST .../toggle 翻转 enabled/disabled
-//	PATCH           改 label / note / status
-func handleAdminCookieItem(w http.ResponseWriter, r *http.Request) {
-	rest := strings.TrimPrefix(r.URL.Path, "/admin/api/cookies/")
-	parts := strings.Split(rest, "/")
-	if len(parts) < 1 || parts[0] == "" {
-		writeJSON(w, 404, map[string]string{"error": "missing id"})
-		return
+// 返回更新后的单行摘要，前端无需重拉全池。保留原有顶层字段供旧客户端使用。
+func writeCookieResult(w http.ResponseWriter, id int64, result map[string]any) {
+	if a := accountByID(id); a != nil {
+		result["item"] = cookieAcctView(*a)
 	}
-	id, err := strconv.ParseInt(parts[0], 10, 64)
-	if err != nil {
+	writeJSON(w, http.StatusOK, result)
+}
+
+func handleAdminCookieItem(w http.ResponseWriter, r *http.Request) {
+	rest := strings.Trim(strings.TrimPrefix(r.URL.Path, "/admin/api/cookies/"), "/")
+	rawID, action, _ := strings.Cut(rest, "/")
+	id, err := strconv.ParseInt(rawID, 10, 64)
+	if err != nil || id <= 0 {
 		writeJSON(w, 400, map[string]string{"error": "bad id"})
 		return
 	}
-	action := ""
-	if len(parts) > 1 {
-		action = parts[1]
+	if action != "" && r.Method != http.MethodPost {
+		writeJSON(w, 405, map[string]string{"error": "method not allowed"})
+		return
 	}
-
+	a := accountByID(id)
+	if a == nil {
+		writeJSON(w, 404, map[string]string{"error": "account not found"})
+		return
+	}
 	switch r.Method {
+	case http.MethodGet:
+		writeJSON(w, 200, map[string]any{"item": cookieAcctView(*a)})
 	case http.MethodDelete:
 		if err := accountDelete(id); err != nil {
 			writeJSON(w, 500, map[string]string{"error": err.Error()})
@@ -153,113 +161,121 @@ func handleAdminCookieItem(w http.ResponseWriter, r *http.Request) {
 		logf("[cookies] 删除账号 #%d", id)
 		writeJSON(w, 200, map[string]bool{"ok": true})
 	case http.MethodPost:
-		if action == "rotate" {
-			for _, a := range accountList() {
-				if a.ID == id {
-					iv, names, err := rotateAccount(a)
-					if err != nil {
-						writeJSON(w, 200, map[string]interface{}{"ok": false, "detail": err.Error()})
-						return
-					}
-					detail := "保活成功"
-					if len(names) > 0 {
-						detail = "保活成功，刷新了 " + strings.Join(names, ", ")
-					}
-					writeJSON(w, 200, map[string]interface{}{
-						"ok": true, "detail": detail, "refreshed": names, "next_sec": int(iv.Seconds())})
-					return
-				}
-			}
-			writeJSON(w, 404, map[string]string{"error": "account not found"})
-			return
-		}
-		if action == "check" {
-			for _, a := range accountList() {
-				if a.ID == id {
-					writeJSON(w, 200, checkAccountCookie(a))
-					return
-				}
-			}
-			writeJSON(w, 404, map[string]string{"error": "account not found"})
-			return
-		}
-		if action != "toggle" {
-			writeJSON(w, 400, map[string]string{"error": "unknown action"})
-			return
-		}
-		cur := ""
-		for _, a := range accountList() {
-			if a.ID == id {
-				cur = a.Status
-				break
-			}
-		}
-		next := "enabled"
-		if cur == "enabled" {
-			next = "disabled"
-		}
-		if err := accountSetStatus(id, next); err != nil {
-			writeJSON(w, 500, map[string]string{"error": err.Error()})
-			return
-		}
-		writeJSON(w, 200, map[string]interface{}{"status": next})
-	case http.MethodPatch:
-		var p struct {
-			Label    *string `json:"label"`
-			Note     *string `json:"note"`
-			Status   *string `json:"status"`
-			AuthUser *int    `json:"authuser"`
-			// ProxyID 手动指定绑定的出口（#80），0 = 清掉绑定，下次用到哪个出口再自动绑。
-			ProxyID *int64 `json:"proxy_id"`
-		}
-		body, _ := io.ReadAll(r.Body)
-		if err := json.Unmarshal(body, &p); err != nil {
-			writeJSON(w, 400, map[string]string{"error": "bad json"})
-			return
-		}
-		if p.ProxyID != nil {
-			if *p.ProxyID < 0 || (*p.ProxyID > 0 && !proxyExists(*p.ProxyID)) {
-				writeJSON(w, 400, map[string]string{"error": "proxy not found"})
+		switch action {
+		case "check":
+			c := checkAccountCookie(*a)
+			writeCookieResult(w, id, map[string]any{
+				"ok": c.OK, "detail": c.Detail, "proxy_name": c.ProxyName, "took_ms": c.TookMs,
+			})
+		case "rotate":
+			iv, names, err := rotateAccount(*a)
+			if err != nil {
+				writeCookieResult(w, id, map[string]any{"ok": false, "detail": err.Error()})
 				return
 			}
-			bindAccountProxy(id, *p.ProxyID)
-		}
-		if p.AuthUser != nil {
-			if err := accountSetAuthUser(id, *p.AuthUser); err != nil {
-				writeJSON(w, 400, map[string]string{"error": err.Error()})
-				return
+			detail := "保活成功"
+			if len(names) > 0 {
+				detail = "保活成功，刷新了 " + strings.Join(names, ", ")
 			}
-		}
-		if p.Status != nil {
-			if err := accountSetStatus(id, *p.Status); err != nil {
-				writeJSON(w, 400, map[string]string{"error": err.Error()})
-				return
+			writeCookieResult(w, id, map[string]any{
+				"ok": true, "detail": detail, "refreshed": names, "next_sec": int(iv.Seconds()),
+			})
+		case "toggle":
+			next := "enabled"
+			if a.Status == "enabled" {
+				next = "disabled"
 			}
-		}
-		if p.Label != nil || p.Note != nil {
-			// 只改传了的字段：没传的沿用当前值。
-			var curLabel, curNote string
-			for _, a := range accountList() {
-				if a.ID == id {
-					curLabel, curNote = a.Label, a.Note
-					break
-				}
-			}
-			if p.Label != nil {
-				curLabel = *p.Label
-			}
-			if p.Note != nil {
-				curNote = *p.Note
-			}
-			if err := accountUpdateMeta(id, curLabel, curNote); err != nil {
+			if err := accountSetStatus(id, next); err != nil {
 				writeJSON(w, 500, map[string]string{"error": err.Error()})
 				return
 			}
+			writeCookieResult(w, id, map[string]any{"status": next})
+		default:
+			writeJSON(w, 400, map[string]string{"error": "unknown action"})
 		}
-		writeJSON(w, 200, map[string]bool{"ok": true})
+	case http.MethodPatch:
+		patchCookieAccount(w, r, *a)
 	default:
 		writeJSON(w, 405, map[string]string{"error": "method not allowed"})
 	}
+}
+
+// 所有字段先验证再用一条 UPDATE 修改，失败时不留下部分变更。
+// 换凭证须显式提交 cookie，不改变未指定的启停状态、绑定、标签或历史请求归属。
+func patchCookieAccount(w http.ResponseWriter, r *http.Request, a CookieAccount) {
+	var p struct {
+		Label    *string `json:"label"`
+		Note     *string `json:"note"`
+		Status   *string `json:"status"`
+		AuthUser *int    `json:"authuser"`
+		ProxyID  *int64  `json:"proxy_id"`
+		Cookie   *string `json:"cookie"`
+	}
+	fail := func(msg string) { writeJSON(w, 400, map[string]string{"error": msg}) }
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 1<<20))
+	if err != nil || json.Unmarshal(body, &p) != nil {
+		fail("bad json")
+		return
+	}
+	var fields []string
+	var args []any
+	set := func(name string, value any) {
+		fields = append(fields, name+"=?")
+		args = append(args, value)
+	}
+	if p.ProxyID != nil {
+		if *p.ProxyID < 0 || (*p.ProxyID > 0 && !proxyExists(*p.ProxyID)) {
+			fail("proxy not found")
+			return
+		}
+		set("proxy_id", *p.ProxyID)
+	}
+	if p.AuthUser != nil {
+		if *p.AuthUser < 0 || *p.AuthUser > maxAuthUser {
+			fail(fmt.Sprintf("账号序号要在 0..%d 之间", maxAuthUser))
+			return
+		}
+		set("authuser", *p.AuthUser)
+	}
+	if p.Status != nil {
+		if *p.Status != "enabled" && *p.Status != "disabled" {
+			fail("invalid status")
+			return
+		}
+		set("status", *p.Status)
+	}
+	if p.Label != nil {
+		set("label", strings.TrimSpace(*p.Label))
+	}
+	if p.Note != nil {
+		set("note", strings.TrimSpace(*p.Note))
+	}
+	replaced := false
+	if p.Cookie != nil {
+		c, err := validatePanelCookie(a.Label, *p.Cookie)
+		if err != nil {
+			fail(err.Error())
+			return
+		}
+		if c != a.Cookie {
+			replaced = true
+			set("cookie", c)
+			set("fail_count", 0)
+			set("last_ok_at", 0)
+			set("last_error", "")
+		}
+	}
+	if len(fields) > 0 {
+		if _, err := getDB().Exec("UPDATE accounts SET "+strings.Join(fields, ", ")+" WHERE id=?", append(args, a.ID)...); err != nil {
+			writeJSON(w, 500, map[string]string{"error": "account update failed"})
+			return
+		}
+	}
+	if replaced {
+		clearRotationStatus(a.ID)
+		invalidateXSRF(a.Cookie)
+	}
+	writeCookieResult(w, a.ID, map[string]any{"ok": true})
 }
 
 // handleAdminCookieSync — POST /admin/api/cookies/sync，给浏览器扩展定时推 cookie。

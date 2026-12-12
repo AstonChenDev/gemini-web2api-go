@@ -349,12 +349,19 @@ URL's content) is not implemented yet.
 - **Overview** — 24h KPIs, request volume / P50 latency dual-axis chart, per-model and per-proxy breakdowns, IP rate-limit usage, one-click connectivity check
 - **Requests** — request log (metadata only, no prompt/response content), status/model filters, pagination
 - **Proxy pool** — runtime CRUD, enable/disable, circuit breaker on repeated failures (each proxy is its own IP slot)
-- **Cookie pool** — import multiple signed-in Google accounts; requests rotate through them **least-recently-used first**. One-click "check" tells you whether an account is still signed in, and **dead accounts are flagged in red** so you know which to re-import; `__Secure-1PSIDTS` is rotated automatically plus a 10-minute keepalive; each account is pinned to its own exit; when several Google accounts are signed in to one browser, the "account index" picks which one to use. The list shows redacted summaries only (cookie count / key entries / last 4 of SAPISID / failure count)
+- **Cookie pool** — Search by ID, label, note or proxy. Filter by status, sign-in warnings and proxy availability. Click the account name to view details, edit notes or replace credentials. Only masked summaries go back to the browser.
 - **System logs** — recent service logs (in-memory ring buffer, never written to disk), filterable by level and copyable; API `GET /admin/api/logs?format=text&tail=100`
 - **Settings** — runtime config form (saved settings take effect immediately), API key rotation, read-only view of deploy-time config
 - **About** — current and latest version plus a manual update check; when a newer release exists it shows the release notes, the Docker upgrade command and per-platform binary download links (the binary is never replaced automatically; upgrading is still up to you)
 
-The frontend is a single HTML file and Chart.js is embedded in the binary, **not loaded from a CDN**, so the panel also works on air-gapped or intranet deployments.
+HTML, styles, scripts and Chart.js ship in the binary for offline use.
+
+### Managing cookie accounts
+
+- Attention covers sign-in failures, refused token renewals and missing key cookies. Check sign-in after a refused renewal. Renewal observations start when the service starts. The proxy column reports cooldowns and rate limits separately.
+- Checks, renewals and status changes report progress in each row. Select multiple accounts to run up to three actions at once. Stop queue cancels pending work only. Select failed lets you retry just those accounts.
+- Queue state lives in the page. Switching admin sections keeps it running. Reloading, closing the tab or signing out discards pending work. Refresh retrieves current account and proxy status.
+- Verify the account and browser index before replacing a cookie. A changed cookie clears authentication failures and the last success marker. It keeps the account ID, notes, binding and enabled state. Enable disabled accounts separately.
 
 **Serving it under a path prefix needs no extra configuration**: every URL in the panel is relative, so forwarding `https://example.com/gemini/` to this service's `/` is enough to open `https://example.com/gemini/admin`. (Requesting `/admin` without the trailing slash 301s to `admin/` — relative URLs resolve against the document URL's *directory*, and the two forms differ by one level, so they have to be normalised first.)
 

@@ -116,15 +116,24 @@ func warnMissingOSID(label, cookie string) {
 // 一份没填的逐项模板（键名在、值全空）放进池子，存成一整段 JSON，
 // 之后每次轮到它都注定失败。
 func accountAdd(label, cookie, note string) (int64, error) {
+	c, err := validatePanelCookie(label, cookie)
+	if err != nil {
+		return 0, err
+	}
+	return accountInsert(label, c, note)
+}
+
+// 面板新增、原地更新均须经过相同的校验。
+func validatePanelCookie(label, cookie string) (string, error) {
 	c, ok := normalizeCookie(cookie, "手工添加的 cookie")
 	if !ok {
-		return 0, fmt.Errorf("cookie 解析失败：既不是 \"k=v; k=v\" 串，也不是可识别的 JSON")
+		return "", fmt.Errorf("cookie 解析失败：既不是 \"k=v; k=v\" 串，也不是可识别的 JSON")
 	}
 	if extractSAPISID(c) == "" {
-		return 0, fmt.Errorf("cookie 里没有 SAPISID，多半没复制全（需要 gemini.google.com 下的完整 cookie，至少含 SID / HSID / SSID / APISID / SAPISID / __Secure-1PSID）")
+		return "", fmt.Errorf("cookie 里没有 SAPISID，多半没复制全（需要 gemini.google.com 下的完整 cookie，至少含 SID / HSID / SSID / APISID / SAPISID / __Secure-1PSID）")
 	}
 	warnMissingOSID(label, c)
-	return accountInsert(label, c, note)
+	return c, nil
 }
 
 // accountAdopt 是启动时导入既有配置专用的：**不做 SAPISID 检查**。
@@ -197,6 +206,9 @@ func accountByID(id int64) *CookieAccount {
 // accountDelete 删除一条。
 func accountDelete(id int64) error {
 	_, err := getDB().Exec(`DELETE FROM accounts WHERE id=?`, id)
+	if err == nil {
+		clearRotationStatus(id)
+	}
 	return err
 }
 
@@ -901,6 +913,9 @@ func accountSync(label string, authuser int, cookie string) (accountSyncResult, 
 		`UPDATE accounts SET cookie=?, fail_count=0, last_error='', status=? WHERE id=?`,
 		c, status, hit.ID); err != nil {
 		return accountSyncResult{}, err
+	}
+	if cookieIdentity(hit.Cookie) != cookieIdentity(c) {
+		clearRotationStatus(hit.ID)
 	}
 	if reenable {
 		logf("[cookie] 账号 #%d 收到新 cookie，已从自动停用中恢复", hit.ID)

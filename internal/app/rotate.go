@@ -52,6 +52,7 @@ var rotate1PSIDTSCookies = []string{"__Secure-1PSID", "__Secure-1PSIDTS"}
 var (
 	psidtsMu     sync.Mutex
 	psidtsLastAt = map[int64]time.Time{}
+	psidtsStatus = map[int64]string{} // 只存结果分类，不保留错误原文和响应体
 )
 
 // 页面里形如：init('4162200486104360679', 658.0, 0.0, 0.0, 600.0)
@@ -169,6 +170,30 @@ func note1PSIDTSAttempt(id int64, err error) {
 	}
 	psidtsMu.Lock()
 	psidtsLastAt[id] = time.Now()
+	switch {
+	case err == nil:
+		psidtsStatus[id] = "ok"
+	case rotateErrIsAuth(err):
+		psidtsStatus[id] = "rejected"
+	default:
+		psidtsStatus[id] = "limited"
+	}
+	psidtsMu.Unlock()
+}
+
+func rotationStatus(id int64) (string, int64) {
+	psidtsMu.Lock()
+	defer psidtsMu.Unlock()
+	if at := psidtsLastAt[id]; !at.IsZero() && psidtsStatus[id] != "" {
+		return psidtsStatus[id], at.Unix()
+	}
+	return "", 0
+}
+
+// 清除过期提示，保留已有的请求间隔和限流退避。
+func clearRotationStatus(id int64) {
+	psidtsMu.Lock()
+	delete(psidtsStatus, id)
 	psidtsMu.Unlock()
 }
 

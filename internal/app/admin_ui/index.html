@@ -376,6 +376,8 @@
     * { transition: none !important; animation: none !important; }
   }
 </style>
+<link rel="stylesheet" href="cookie_pool.css">
+<script src="cookie_pool.js"></script>
 </head>
 <body>
 <div id="app"></div>
@@ -667,78 +669,7 @@ const pages = {
     `;
   },
 
-  cookies: async () => {
-    const data = await api('api/cookies');
-    const items = data.items || [];
-    const deadN = items.filter(a => a.health === 'dead').length;
-    return `
-      <div class="panel page-fill">
-        <h2>Cookie 池
-          <span class="controls">
-            ${deadN > 0 ? '<span class="badge fail" style="margin-right:8px" title="' + t('这些号鉴权在失败，多半 cookie 过期了，建议用 Firefox 重新导出') + '">' + deadN + ' ' + t('疑似失效') + '</span>' : ''}
-            <span class="badge ${data.enabled > 0 ? 'ok' : 'muted'}" style="margin-right:8px">${LANG === 'en' ? (data.enabled || 0) + ' active / ' + (data.total || 0) + ' total' : (data.enabled || 0) + ' 启用 / ' + (data.total || 0) + ' 共'}</span>
-            <button class="btn" onclick="addCookieAcct()">+ 导入 Cookie</button>
-          </span>
-        </h2>
-        <details class="note">
-          <summary>每行一个 Google 登录态账号</summary>
-          <div class="body">
-            粘贴 gemini.google.com 下的<b>完整 cookie 串</b>（至少含 SID / HSID / SSID /
-            APISID / SAPISID / __Secure-1PSID / __Secure-1PSIDTS）。请求时按<b>最久未用优先</b>自动轮转挑一个
-            启用的账号，媒体生成有每账号 10/天 的配额，配越多号总容量越大。<br><br>
-            凭证保存后<b>不再回传浏览器</b>，列表只显示脱敏摘要（cookie 数 / 关键项 /
-            SAPISID 末 4 位 / 失败次数）。缺 <code>__Secure-1PSIDTS</code> 的号会标黄，
-            首次保活会尝试向 Google 补发；若反复失败请用 <b>Firefox</b> 重新导出
-            （Chrome 新版本的设备绑定会话续不了）。
-          </div>
-        </details>
-        <div class="table-scroll">
-          <table>
-            <colgroup>
-              <col style="width:48px"><col style="width:160px"><col style="width:80px">
-              <col style="width:150px"><col style="width:92px"><col style="width:64px">
-              <col style="width:150px"><col><col style="width:150px">
-            </colgroup>
-            <thead><tr>
-              <th class="nw">ID</th><th class="nw">标签</th><th class="nw">状态</th>
-              <th class="nw">关键 Cookie</th><th class="nw">SAPISID</th><th class="nw">失败</th>
-              <th class="nw">最近成功</th><th>最近错误</th><th class="nw">操作</th>
-            </tr></thead>
-            <tbody>${items.map(a => `
-              <tr class="${a.health === 'dead' ? 'row-dead' : ''}">
-                <td class="num nw">${a.id}</td>
-                <td class="truncate" title="${escapeHtml(a.label || '')}">${a.label ? escapeHtml(a.label) : '<span class="badge muted">未命名</span>'}${a.authuser > 0 ? ` <span class="badge muted" title="${LANG === 'en' ? 'Account index: requests go to /u/' + a.authuser + '/' : '账号序号：请求走 /u/' + a.authuser + '/'}">/u/${a.authuser}</span>` : ''}</td>
-                <td class="nw">${
-                  a.health === 'dead' ? '<span class="badge fail" title="鉴权在失败，多半 cookie 过期了，建议用 Firefox 重新导出">疑似失效</span>'
-                  : a.health === 'disabled' ? '<span class="badge muted">禁用</span>'
-                  : a.health === 'unknown' ? '<span class="badge warn" title="还没成功用过，点「检测」确认">待检测</span>'
-                  : '<span class="badge ok">正常</span>'
-                }</td>
-                <td class="nw" title="${LANG === 'en' ? 'Total ' + a.cookie_count + ' cookies, key items: ' + (a.key_cookies||[]).join(' / ') : '共 ' + a.cookie_count + ' 个 cookie，关键项：' + (a.key_cookies||[]).join(' / ')}">
-                  <span class="badge ${a.has_1psidts && a.has_osid ? 'ok' : 'warn'}">${(a.key_cookies||[]).length}/10 项</span>
-                  ${a.has_1psidts ? '' : '<span class="badge warn" title="缺 __Secure-1PSIDTS，首次保活会尝试补发；失败请用 Firefox 重新导出">缺 TS</span>'}
-                  ${a.has_osid ? '' : '<span class="badge warn" title="缺 OSID：gemini.google.com 现在要求这一项，缺了会被跳去登录页。请在 gemini.google.com 页面重新导出">缺 OSID</span>'}
-                </td>
-                <td class="pre nw">${a.sapisid_tail ? '…' + escapeHtml(a.sapisid_tail) : '—'}</td>
-                <td class="num nw">${a.fail_count > 0 ? '<span class="badge fail">' + a.fail_count + '</span>' : 0}</td>
-                <td class="nw" style="font-size:12px;color:var(--muted)">${a.last_ok_at ? fmt.ts(a.last_ok_at) : '—'}</td>
-                <td class="pre truncate" title="${escapeHtml(t(a.last_error || ''))}">${escapeHtml(t(a.last_error) || '—')}</td>
-                <td class="nw">
-                  <span class="actions">
-                    <button class="btn muted" onclick="checkCookieAcct(${a.id}, this)">检测</button>
-                    <button class="btn muted" onclick="rotateCookieAcct(${a.id}, this)">保活</button>
-                    <button class="btn muted" onclick="toggleCookieAcct(${a.id})">${a.status === 'enabled' ? '禁用' : '启用'}</button>
-                    <button class="btn muted" onclick="editCookieAcct(${a.id}, ${JSON.stringify(a.label || '').replace(/"/g, '&quot;')}, ${JSON.stringify(a.note || '').replace(/"/g, '&quot;')}, ${a.authuser || 0}, ${a.proxy_id || 0})">编辑</button>
-                    <button class="btn danger" onclick="delCookieAcct(${a.id})">删除</button>
-                  </span>
-                </td>
-              </tr>`).join('') || '<tr><td colspan="9" class="empty">Cookie 池是空的。点「+ 导入 Cookie」加一个登录态账号。</td></tr>'}
-            </tbody>
-          </table>
-        </div>
-      </div>
-    `;
-  },
+  cookies: () => cookiePool.view(),
 
   settings: async () => {
     const k = await api('api/apikey');
@@ -1365,11 +1296,13 @@ const COOKIE_KIND_LABEL = {
   'string': ['cookie 串', 'cookie string'],
 };
 
-async function addCookieAcct() {
-  const data = await buildModal({
-    title: '导入 Cookie',
+async function addCookieAcct(existing = null) {
+  const en = LANG === 'en';
+  await buildModal({
+    title: existing ? (en ? 'Replace cookie #' : '更新 Cookie #') + existing.id : '导入 Cookie',
     wide: true,
-    desc: '在已登录的 <code>https://gemini.google.com</code> 页面用 Cookie-Editor 之类的扩展 <b>Export → JSON</b>，整段粘到下面即可。',
+    desc: existing ? escapeHtml(en ? `Replace the sign-in for ${existing.label || '#' + existing.id}. Keep the name, notes, proxy and enabled state. Verify the account before saving.` :
+      `请核对登录账号 ${existing.label || '#' + existing.id}。更新后保留标签、备注、绑定出口和启停状态，需重新检测。`) : '在已登录的 <code>https://gemini.google.com</code> 页面用 Cookie-Editor 之类的扩展 <b>Export → JSON</b>，整段粘到下面即可。',
     bodyHTML: `
       <div class="field">
         <label>标签</label>
@@ -1384,10 +1317,10 @@ async function addCookieAcct() {
       </div>
 
       <div class="field">
-        <label>Cookie JSON <span class="req">*</span>
+        <label>Cookie / JSON <span class="req">*</span>
           <a href="#" data-role="pickfile" style="float:right;font-weight:normal;">从文件读取</a></label>
         <input type="file" data-role="file" accept=".json,.txt,application/json,text/plain" style="display:none;" />
-        <textarea data-name="cookie" rows="9" spellcheck="false" style="font-family:var(--mono);font-size:12px;"
+        <textarea data-name="cookie" rows="6" autocomplete="off" spellcheck="false" style="font-family:var(--mono);font-size:12px;"
           placeholder='[{"domain": ".google.com", "name": "SAPISID", "value": "..."}, ...]'></textarea>
         <div class="ck-extra" data-role="preview"></div>
         <div class="hint">不是 gemini.google.com 的项（youtube.com、accounts.google.com 等）会自动丢掉。
@@ -1399,14 +1332,17 @@ async function addCookieAcct() {
         <label>备注</label>
         <input data-name="note" type="text" placeholder="可留空" />
       </div>`,
-    submitText: '导入',
+    submitText: existing ? (en ? 'Replace cookie' : '更新 Cookie') : '导入',
     onReady: (overlay) => {
+      overlay.classList.add('cp-import');
+      if (existing) for (const name of ['label','authuser','note']) {
+        overlay.querySelector(`[data-name="${name}"]`).closest('.field').hidden = true;
+      }
       const ta = overlay.querySelector('[data-name=cookie]');
       const pv = overlay.querySelector('[data-role=preview]');
       const fileIn = overlay.querySelector('[data-role=file]');
-      const en = LANG === 'en';
-
       const render = () => {
+        overlay.querySelector('.cp-osid')?.remove();
         const r = parseCookieInput(ta.value);
         if (r.error) { pv.innerHTML = `<span style="color:var(--fail)">${escapeHtml(r.error)}</span>`; return; }
         if (!r.kind) { pv.textContent = ''; return; }
@@ -1436,7 +1372,7 @@ async function addCookieAcct() {
         render();
       };
     },
-    onSubmit: (overlay) => {
+    onSubmit: async (overlay) => {
       const label = (overlay.querySelector('[data-name=label]').value || '').trim();
       const note = (overlay.querySelector('[data-name=note]').value || '').trim();
       const authuser = parseAuthUser(overlay.querySelector('[data-name=authuser]').value);
@@ -1446,28 +1382,31 @@ async function addCookieAcct() {
       const cookie = r.cookie;
       if (!cookie) return { error: 'Cookie 不能为空' };
       if (!parseCookieStr(cookie).SAPISID) return { error: 'cookie 里没有 SAPISID，多半没复制全' };
-      return { label, cookie, note, authuser };
+      if (!parseCookieStr(cookie).OSID && !overlay.querySelector('.cp-osid input')?.checked) {
+        if (!overlay.querySelector('.cp-osid')) {
+          const warning = document.createElement('label');
+          warning.className = 'cp-osid';
+          warning.innerHTML = '<input type="checkbox"> ' + (en ? 'Continue without OSID (sign-in may fail)' : '缺少 OSID 可能导致登录失败，仍要提交');
+          overlay.querySelector('[data-role=preview]').after(warning);
+        }
+        overlay.querySelector('.cp-osid input').focus();
+        return false;
+      }
+      const submit = overlay.querySelector('[data-act=ok]');
+      if (submit.disabled) return false;
+      const caption = submit.textContent;
+      submit.disabled = true;
+      submit.textContent = en ? 'Saving…' : '保存中…';
+      try {
+        await cookiePool.save(existing?.id || 0, existing ? { cookie } : { label, cookie, note, authuser }, existing ? 'replace' : 'add');
+        return true;
+      } catch(e) {
+        submit.disabled = false;
+        submit.textContent = caption;
+        return {error:e.message};
+      }
     },
   });
-  if (!data) return;
-  // 只提醒不拦：OSID 2026-11 才变成必需，判据只来自一个号的实测，硬拦可能挡掉能用的号。
-  if (!/(^|;\s*)OSID=/.test(data.cookie)) {
-    const go = await modalConfirm({
-      title: '缺 OSID',
-      desc: '这串 cookie 里没有 OSID。gemini.google.com 现在要求这一项，缺了请求会被跳去登录页。请在已登录的 gemini.google.com 页面重新导出（F12 → 网络 → 任一发往 gemini.google.com 的请求 → 复制为 cURL）。',
-      confirmText: '仍然导入',
-    });
-    if (!go) return;
-  }
-  const r = await fetch('api/cookies', {
-    method: 'POST', credentials: 'include',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(data),
-  });
-  const j = await r.json();
-  if (j.error) return flash('导入失败：' + j.error);
-  flash('Cookie 已导入 #' + j.id);
-  await refreshPage();
 }
 
 // parseAuthUser 把账号序号输入框的值转成 0..9 的整数，不合法返回 null。空 = 0。
@@ -1476,89 +1415,6 @@ function parseAuthUser(v) {
   if (s === '') return 0;
   if (!/^\d$/.test(s)) return null;
   return parseInt(s, 10);
-}
-
-async function editCookieAcct(id, label, note, authuser, proxyId) {
-  const proxies = (await api('api/proxies')).items || [];
-  const proxyOptions = [{ value: '0', label: '自动（第一次用到哪个代理就绑哪个）' }]
-    .concat(proxies.map(p => ({ value: String(p.id), label: '#' + p.id + ' ' + (p.name || p.url) + (p.enabled ? '' : '（已禁用）') })));
-  const fields = [
-    { name: 'label', label: '标签', value: label || '', placeholder: '账号邮箱' },
-    { name: 'authuser', label: '账号序号', value: String(authuser || 0),
-      hint: '浏览器里同时登了多个 Google 号时用：地址栏 /u/1/ 填 1，没有 /u/ 填 0。' },
-    { name: 'note', label: '备注', value: note || '', placeholder: '可留空' },
-  ];
-  if (proxies.length) {
-    fields.push({ name: 'proxy_id', label: '绑定出口', value: String(proxyId || 0), options: proxyOptions,
-      hint: '这个号固定从哪个代理出去。配合设置里的「账号严格绑定出口」，绑定的代理满了也不会换 IP。' });
-  }
-  const data = await modalForm({
-    title: '编辑 Cookie #' + id,
-    desc: '只改标签、备注、账号序号和绑定出口，不动 cookie 本身。要换 cookie 请删掉重新导入。',
-    fields,
-  });
-  if (!data) return;
-  const au = parseAuthUser(data.authuser);
-  if (au === null) return flash(t('账号序号要填 0 到 9 的整数'));
-  const body = { label: data.label, note: data.note, authuser: au };
-  if (data.proxy_id !== undefined) body.proxy_id = parseInt(data.proxy_id, 10) || 0;
-  const j = await api('api/cookies/' + id, {
-    method: 'PATCH', body: JSON.stringify(body),
-  });
-  if (j.error) return flash(t('保存失败：') + t(j.error));
-  flash(t('已保存'));
-  await refreshPage();
-}
-
-// 检测 cookie 还有没有登录态。判据是 /app 页面里有没有 SNlM0e——cookie 失效时
-// Gemini 不报错、只是把你当匿名，纯文本请求照样 200，所以不能拿"请求成功"当判据。
-async function checkCookieAcct(id, btn) {
-  const old = btn.textContent;
-  btn.textContent = t('检测中…'); btn.disabled = true;
-  try {
-    const r = await fetch('api/cookies/' + id + '/check',
-      { method: 'POST', credentials: 'include' });
-    const d = await r.json().catch(() => ({}));
-    if (!r.ok) { flash(t('检测失败：') + t(d.error || r.status)); return; }
-    const via = d.proxy_name ? `，出口 ${d.proxy_name}` : '';
-    flash((d.ok ? '✓ #' + id + ' ' : '✗ #' + id + ' ') + (d.detail || '') +
-          `${via}，${d.took_ms}ms`);
-    await refreshPage();
-  } finally {
-    btn.textContent = old; btn.disabled = false;
-  }
-}
-
-// 手动触发一次会话保活（刷新 1PSIDTS + SIDCC）。后台启动 15 秒后跑第一次，之后每 10 分钟。
-async function rotateCookieAcct(id, btn) {
-  const old = btn.textContent;
-  btn.textContent = '…'; btn.disabled = true;
-  try {
-    const r = await fetch('api/cookies/' + id + '/rotate',
-      { method: 'POST', credentials: 'include' });
-    const d = await r.json().catch(() => ({}));
-    if (!r.ok) { flash(t('保活失败：') + t(d.error || r.status)); return; }
-    flash((d.ok ? '✓ #' + id + ' ' : '✗ #' + id + ' ') + (d.detail || '') +
-          (d.next_sec ? `，服务端建议 ${d.next_sec}s 后再来` : ''));
-    await refreshPage();
-  } finally { btn.textContent = old; btn.disabled = false; }
-}
-
-async function toggleCookieAcct(id) {
-  await api('api/cookies/' + id + '/toggle', { method: 'POST' });
-  await refreshPage();
-}
-
-async function delCookieAcct(id) {
-  const ok = await modalConfirm({
-    title: '删除 Cookie',
-    desc: `确定删除账号 #${id}？此操作不可撤销，删除后请求不再用它。`,
-    confirmText: '删除', danger: true,
-  });
-  if (!ok) return;
-  await api('api/cookies/' + id, { method: 'DELETE' });
-  flash('已删除');
-  await refreshPage();
 }
 
 async function doLogout() {
@@ -1722,6 +1578,7 @@ function buildModal({ title, desc, bodyHTML, submitText, danger, wide, allowEnte
     if (onReady) onReady(overlay);
 
     const finish = (val) => {
+      if (val === null && overlay.querySelector('[data-act=ok]').disabled) return;
       overlay.remove();
       document.removeEventListener('keydown', keyHandler);
       resolve(val);
@@ -1731,6 +1588,7 @@ function buildModal({ title, desc, bodyHTML, submitText, danger, wide, allowEnte
       e.textContent = t(msg);
       e.style.display = msg ? 'block' : 'none';
       e.className = 'modal-err err';
+      if (msg && overlay.classList.contains('cp-import')) e.scrollIntoView({block:'nearest'});
     };
 
     overlay.querySelector('[data-act=cancel]').onclick = () => finish(null);
@@ -1744,7 +1602,7 @@ function buildModal({ title, desc, bodyHTML, submitText, danger, wide, allowEnte
 
     const keyHandler = (e) => {
       if (e.key === 'Escape') finish(null);
-      if (e.key === 'Enter' && allowEnter && document.activeElement.tagName !== 'TEXTAREA') {
+      if (e.key === 'Enter' && !e.isComposing && allowEnter && !['TEXTAREA','BUTTON','SELECT'].includes(document.activeElement.tagName)) {
         overlay.querySelector('[data-act=ok]').click();
       }
     };
@@ -1752,7 +1610,7 @@ function buildModal({ title, desc, bodyHTML, submitText, danger, wide, allowEnte
 
     // 自动 focus 第一个 input
     setTimeout(() => {
-      const first = overlay.querySelector('input,textarea');
+      const first = [...overlay.querySelectorAll('input,textarea')].find(el => el.getClientRects().length);
       if (first) first.focus();
     }, 50);
   });
@@ -1819,6 +1677,7 @@ let pageSeq = 0;
 // 用户看到的只是抖动。要重新取数有「刷新」按钮，走 refreshPage()。
 async function switchPage(name, force = false) {
   if (!force && name === currentPage) return;
+  if (currentPage === 'cookies') cookiePool.leave();
   const seq = ++pageSeq;
   currentPage = name;
 
@@ -1843,10 +1702,12 @@ async function switchPage(name, force = false) {
   clearTimeout(slow);
   if (seq !== pageSeq) return;   // 期间又点了别的页，丢弃这次结果
   main.innerHTML = html;
+  if (name === 'cookies') cookiePool.mount();
   if (name === 'about') renderUpdate();
 
   if (name === 'dashboard') {
     await loadChart('24h');
+    if (seq !== pageSeq) return;
     document.getElementById('rangeSel').onchange = (e) => loadChart(e.target.value);
     await populateTestProxies();
   }
@@ -2090,11 +1951,14 @@ async function loadSideStat() {
       ['模型', root ? root.models.length + (LANG === 'en' ? ' models' : ' 个') : '—'],
       ['Cookie', ck && ck.items && ck.items.length ? ck.items.length + (LANG === 'en' ? ' accounts' : ' 个') : t('匿名')],
       ['IP slot', usage ? (usage.items || []).length + (LANG === 'en' ? ' slots' : ' 个') : '—'],
-    ].map(([k, v]) => `<div class="sf-row"><span>${t(k)}</span><b>${v}</b></div>`).join('');
+    ].map(([k, v]) => `<div class="sf-row"><span>${t(k)}</span><b${k==='Cookie'?' id="sidebarCookieCount"':''}>${v}</b></div>`).join('');
   } catch (e) { box.innerHTML = ''; }
 }
 
 function renderLogin() {
+  cookiePool.reset();
+  currentPage = null;
+  pageSeq++;
   document.getElementById('app').innerHTML = `
     <div class="login-box">
       <h1><span class="spark" style="width:20px;height:20px;background:var(--g-sweep);
@@ -2980,6 +2844,11 @@ function toggleLang() {
   try { localStorage.setItem('lang', LANG); } catch (e) {}
   i18nApply();
   updateLangBtn();
+  if (currentPage === 'cookies') {
+    cookiePool.leave();
+    document.getElementById('main').innerHTML = cookiePool.view();
+    cookiePool.mount();
+  }
   if (currentPage === 'dashboard') {
     const range = document.getElementById('rangeSel')?.value || '24h';
     loadChart(range);
