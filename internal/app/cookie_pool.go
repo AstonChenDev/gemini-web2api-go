@@ -1,6 +1,7 @@
 package app
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -15,6 +16,7 @@ import (
 // CookieAccount 是 cookie 池里的一行：一个 Google 登录态账号。
 type CookieAccount struct {
 	ID         int64  `json:"id"`
+	Email      string `json:"email"`
 	Label      string `json:"label"`
 	Cookie     string `json:"cookie"` // 完整串，API 层按需脱敏后再返回
 	Status     string `json:"status"`
@@ -168,7 +170,7 @@ func accountInsert(label, cookie, note string) (int64, error) {
 // accountList 返回池里全部账号，按 id 升序。
 func accountList() []CookieAccount {
 	rows, err := getDB().Query(
-		`SELECT id, label, cookie, status, note, created_at, last_used_at, last_ok_at, last_error, fail_count, proxy_id, authuser
+		`SELECT id, label, cookie, status, note, created_at, last_used_at, last_ok_at, last_error, fail_count, proxy_id, authuser, email
 		 FROM accounts ORDER BY id`)
 	if err != nil {
 		return nil
@@ -178,7 +180,7 @@ func accountList() []CookieAccount {
 	for rows.Next() {
 		var a CookieAccount
 		if err := rows.Scan(&a.ID, &a.Label, &a.Cookie, &a.Status, &a.Note,
-			&a.CreatedAt, &a.LastUsedAt, &a.LastOkAt, &a.LastError, &a.FailCount, &a.ProxyID, &a.AuthUser); err != nil {
+			&a.CreatedAt, &a.LastUsedAt, &a.LastOkAt, &a.LastError, &a.FailCount, &a.ProxyID, &a.AuthUser, &a.Email); err != nil {
 			continue
 		}
 		out = append(out, a)
@@ -193,10 +195,10 @@ func accountList() []CookieAccount {
 func accountByID(id int64) *CookieAccount {
 	var a CookieAccount
 	err := getDB().QueryRow(
-		`SELECT id, label, cookie, status, note, created_at, last_used_at, last_ok_at, last_error, fail_count, proxy_id, authuser
+		`SELECT id, label, cookie, status, note, created_at, last_used_at, last_ok_at, last_error, fail_count, proxy_id, authuser, email
 		 FROM accounts WHERE id=?`, id).
 		Scan(&a.ID, &a.Label, &a.Cookie, &a.Status, &a.Note,
-			&a.CreatedAt, &a.LastUsedAt, &a.LastOkAt, &a.LastError, &a.FailCount, &a.ProxyID, &a.AuthUser)
+			&a.CreatedAt, &a.LastUsedAt, &a.LastOkAt, &a.LastError, &a.FailCount, &a.ProxyID, &a.AuthUser, &a.Email)
 	if err != nil {
 		return nil
 	}
@@ -236,7 +238,7 @@ func accountSetAuthUser(id int64, n int) error {
 	if n < 0 || n > maxAuthUser {
 		return fmt.Errorf("账号序号要在 0..%d 之间，收到 %d", maxAuthUser, n)
 	}
-	_, err := getDB().Exec(`UPDATE accounts SET authuser=? WHERE id=?`, n, id)
+	_, err := getDB().Exec(`UPDATE accounts SET authuser=?, email='' WHERE id=? AND authuser<>?`, n, id, n)
 	return err
 }
 
@@ -553,7 +555,7 @@ func pickCookieAccountIf(skip map[int64]bool, accept func(*CookieAccount) bool) 
 	// 出口就按"无偏好"选了；等换号换到好号，出口已经定死 —— 于是好号的出口
 	// 粘性被坏号带偏。实测 1 好 2 坏时出口在两个代理间对半分。
 	rows, err := getDB().Query(
-		`SELECT id, label, cookie, status, note, created_at, last_used_at, last_ok_at, last_error, fail_count, proxy_id, authuser
+		`SELECT id, label, cookie, status, note, created_at, last_used_at, last_ok_at, last_error, fail_count, proxy_id, authuser, email
 		 FROM accounts WHERE status='enabled' ORDER BY fail_count ASC, last_used_at ASC, id ASC`)
 	if err != nil {
 		return nil, false
@@ -562,7 +564,7 @@ func pickCookieAccountIf(skip map[int64]bool, accept func(*CookieAccount) bool) 
 	for rows.Next() {
 		var a CookieAccount
 		if err := rows.Scan(&a.ID, &a.Label, &a.Cookie, &a.Status, &a.Note,
-			&a.CreatedAt, &a.LastUsedAt, &a.LastOkAt, &a.LastError, &a.FailCount, &a.ProxyID, &a.AuthUser); err != nil {
+			&a.CreatedAt, &a.LastUsedAt, &a.LastOkAt, &a.LastError, &a.FailCount, &a.ProxyID, &a.AuthUser, &a.Email); err != nil {
 			continue
 		}
 		if skip[a.ID] || (accept != nil && !accept(&a)) {
@@ -662,28 +664,37 @@ type CookieCheck struct {
 //
 // 只抓页面，不发对话，不消耗生成配额。
 func checkAccountCookie(a CookieAccount) CookieCheck {
-	t0 := time.Now()
-	picked, ok, err := acquireSlot(a.ProxyID)
-	if !ok {
-		return CookieCheck{Detail: "拿不到出口：" + err.Error()}
-	}
-	defer releaseSlot(picked.ID)
-	proxyURL := picked.URL
-	name := picked.Name
-	if name == "" {
-		name = "直连"
-	}
+	return checkAccountLogin(context.Background(), a, false)
+}
 
-	// 先作废缓存，否则可能拿到几分钟前的旧结论，检测就没意义了
-	invalidateXSRF(a.Cookie)
-	_, err = getXSRF(a.Cookie, a.AuthUser, proxyURL)
+// 仅补全邮箱不改变启停或健康计数，常规检测仍按原规则判定登录态。
+func checkAccountLogin(ctx context.Context, a CookieAccount, emailOnly bool) CookieCheck {
+	t0 := time.Now()
+	// 校验始终读取新页面。出口满载时保留原有缓存，避免影响其他在途请求。
+	email, route, err := inspectLogin(ctx, a)
+	name := route.Name
 	took := time.Since(t0).Milliseconds()
 	if err != nil {
-		// 断网、被拦这类不是 cookie 的错，不动健康度（也不算成功）
-		if xsrfErrBlamesCookie(err) {
-			markAccountResult(a.ID, false, err.Error())
+		if !emailOnly && xsrfErrBlamesCookie(err) {
+			invalidateXSRF(a.Cookie)
+			if cur := accountByID(a.ID); cur != nil && cur.AuthUser == a.AuthUser && cookieIdentity(cur.Cookie) == cookieIdentity(a.Cookie) {
+				markAccountResult(a.ID, false, err.Error())
+			}
 		}
-		return CookieCheck{Detail: explainCookieFailure(err), ProxyName: name, TookMs: took}
+		detail := explainCookieFailure(err)
+		if name == "" {
+			detail = err.Error()
+		}
+		return CookieCheck{Detail: detail, ProxyName: name, TookMs: took}
+	}
+	if err := saveDetectedEmail(a, email); err != nil {
+		return CookieCheck{Detail: err.Error(), ProxyName: name, TookMs: took}
+	}
+	if emailOnly {
+		if email == "" {
+			return CookieCheck{Detail: "登录有效，页面未提供可核实的邮箱", ProxyName: name, TookMs: took}
+		}
+		return CookieCheck{OK: true, Detail: "已识别邮箱", ProxyName: name, TookMs: took}
 	}
 	markAccountResult(a.ID, true, "")
 	detail := "登录态有效"
@@ -803,13 +814,15 @@ func updateAccountCookie(id int64, cookie string) {
 		return
 	}
 	var cur string
-	if err := getDB().QueryRow(`SELECT cookie FROM accounts WHERE id=?`, id).Scan(&cur); err == nil {
-		if got, want := cookieIdentity(cookie), cookieIdentity(cur); got != want {
-			logf("[cookie] 账号 #%d 的刷新结果身份对不上，已丢弃不写回", id)
-			return
-		}
+	if err := getDB().QueryRow(`SELECT cookie FROM accounts WHERE id=?`, id).Scan(&cur); err != nil {
+		return
 	}
-	_, _ = getDB().Exec(`UPDATE accounts SET cookie=? WHERE id=?`, cookie, id)
+	if cookieIdentity(cookie) != cookieIdentity(cur) {
+		logf("[cookie] 账号 #%d 的刷新结果身份对不上，已丢弃不写回", id)
+		return
+	}
+	// 检查和写入之间可能刚好在面板更换了凭证。
+	_, _ = getDB().Exec(`UPDATE accounts SET cookie=? WHERE id=? AND cookie=?`, cookie, id, cur)
 }
 
 // xsrfErrBlamesCookie 判断取 XSRF（抓 /app）失败是不是 cookie 的错。
@@ -857,6 +870,10 @@ type accountSyncResult struct {
 // 写入时清掉失败计数。被**自动停用**的号（fail_count 到了阈值）一并重新启用——
 // 它停用的原因就是 cookie 失效，现在换了新的；用户手动停用的（fail_count 没到阈值）不动。
 func accountSync(label string, authuser int, cookie string) (accountSyncResult, error) {
+	return accountSyncContext(context.Background(), label, authuser, cookie)
+}
+
+func accountSyncContext(ctx context.Context, label string, authuser int, cookie string) (accountSyncResult, error) {
 	if authuser < 0 || authuser > maxAuthUser {
 		return accountSyncResult{}, fmt.Errorf("账号序号要在 0..%d 之间", maxAuthUser)
 	}
@@ -889,14 +906,9 @@ func accountSync(label string, authuser int, cookie string) (accountSyncResult, 
 	}
 
 	if hit == nil {
-		id, err := accountInsert(label, c, "由浏览器扩展同步")
+		id, err := importAccount(ctx, CookieAccount{Label: label, Cookie: c, Note: "由浏览器扩展同步", AuthUser: authuser})
 		if err != nil {
 			return accountSyncResult{}, err
-		}
-		if authuser != 0 {
-			if err := accountSetAuthUser(id, authuser); err != nil {
-				return accountSyncResult{}, err
-			}
 		}
 		return accountSyncResult{ID: id, Action: "added"}, nil
 	}
@@ -909,10 +921,29 @@ func accountSync(label string, authuser int, cookie string) (accountSyncResult, 
 	if reenable {
 		status = "enabled"
 	}
-	if _, err := getDB().Exec(
-		`UPDATE accounts SET cookie=?, fail_count=0, last_error='', status=? WHERE id=?`,
-		c, status, hit.ID); err != nil {
+	email := hit.Email
+	if cookieIdentity(hit.Cookie) != ident {
+		verified, err := verifyReplacement(ctx, *hit, c, authuser, hit.ProxyID)
+		if err != nil {
+			return accountSyncResult{}, err
+		}
+		email = verified
+	}
+	emailWriteMu.Lock()
+	defer emailWriteMu.Unlock()
+	if hit.Email == "" && email != "" {
+		if err := checkDuplicateEmail(email, hit.ID); err != nil {
+			return accountSyncResult{}, err
+		}
+	}
+	res, err := getDB().Exec(
+		`UPDATE accounts SET cookie=?, email=?, fail_count=0, last_error='', status=? WHERE id=? AND authuser=? AND cookie=? AND email=? AND status=?`,
+		c, email, status, hit.ID, hit.AuthUser, hit.Cookie, hit.Email, hit.Status)
+	if err != nil {
 		return accountSyncResult{}, err
+	}
+	if n, _ := res.RowsAffected(); n != 1 {
+		return accountSyncResult{}, errAccountChanged
 	}
 	if cookieIdentity(hit.Cookie) != cookieIdentity(c) {
 		clearRotationStatus(hit.ID)

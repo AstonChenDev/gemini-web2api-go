@@ -2,6 +2,7 @@ package app
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -55,6 +56,7 @@ func cookieAcctView(a CookieAccount) map[string]interface{} {
 	return map[string]interface{}{
 		"id":           a.ID,
 		"label":        a.Label,
+		"email":        a.Email,
 		"status":       a.Status,
 		"health":       health,
 		"rotation":     rotation,
@@ -107,21 +109,34 @@ func handleAdminCookies(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, 400, map[string]string{"error": fmt.Sprintf("账号序号要在 0..%d 之间", maxAuthUser)})
 			return
 		}
-		id, err := accountAdd(p.Label, p.Cookie, p.Note)
+		c, err := validatePanelCookie(p.Label, p.Cookie)
 		if err != nil {
 			writeJSON(w, 400, map[string]string{"error": err.Error()})
 			return
 		}
-		if p.AuthUser != 0 {
-			if err := accountSetAuthUser(id, p.AuthUser); err != nil {
-				writeJSON(w, 500, map[string]string{"error": err.Error()})
-				return
-			}
+		id, err := importAccount(r.Context(), CookieAccount{Cookie: c, AuthUser: p.AuthUser, Label: p.Label, Note: p.Note})
+		if err != nil {
+			writeEmailError(w, err)
+			return
 		}
 		logf("[cookies] 新增账号 #%d label=%q authuser=%d", id, strings.TrimSpace(p.Label), p.AuthUser)
 		writeCookieResult(w, id, map[string]any{"id": id})
 	default:
 		writeJSON(w, 405, map[string]string{"error": "method not allowed"})
+	}
+}
+
+func writeEmailError(w http.ResponseWriter, err error) {
+	var duplicate *duplicateAccountError
+	switch {
+	case errors.As(err, &duplicate):
+		writeJSON(w, 409, map[string]any{"error": err.Error(), "code": "duplicate_account", "existing_id": duplicate.id})
+	case errors.Is(err, errWrongAccountIndex), errors.Is(err, errDifferentEmail), errors.Is(err, errAccountChanged):
+		writeJSON(w, 409, map[string]string{"error": err.Error(), "code": "identity_mismatch"})
+	case errors.Is(err, errUnverifiedEmail):
+		writeJSON(w, 422, map[string]string{"error": err.Error(), "code": "email_unverified"})
+	default:
+		writeJSON(w, 500, map[string]string{"error": "account update failed"})
 	}
 }
 
@@ -162,8 +177,8 @@ func handleAdminCookieItem(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 200, map[string]bool{"ok": true})
 	case http.MethodPost:
 		switch action {
-		case "check":
-			c := checkAccountCookie(*a)
+		case "check", "email":
+			c := checkAccountLogin(r.Context(), *a, action == "email")
 			writeCookieResult(w, id, map[string]any{
 				"ok": c.OK, "detail": c.Detail, "proxy_name": c.ProxyName, "took_ms": c.TookMs,
 			})
@@ -250,24 +265,57 @@ func patchCookieAccount(w http.ResponseWriter, r *http.Request, a CookieAccount)
 	if p.Note != nil {
 		set("note", strings.TrimSpace(*p.Note))
 	}
-	replaced := false
+	cookie, authuser, proxyID := a.Cookie, a.AuthUser, a.ProxyID
+	if p.AuthUser != nil {
+		authuser = *p.AuthUser
+	}
+	if p.ProxyID != nil {
+		proxyID = *p.ProxyID
+	}
 	if p.Cookie != nil {
 		c, err := validatePanelCookie(a.Label, *p.Cookie)
 		if err != nil {
 			fail(err.Error())
 			return
 		}
-		if c != a.Cookie {
-			replaced = true
-			set("cookie", c)
-			set("fail_count", 0)
-			set("last_ok_at", 0)
-			set("last_error", "")
+		cookie = c
+	}
+	replaced := cookie != a.Cookie || authuser != a.AuthUser
+	where := " WHERE id=?"
+	argsWhere := []any{a.ID}
+	if replaced {
+		email, err := verifyReplacement(r.Context(), a, cookie, authuser, proxyID)
+		if err != nil {
+			writeEmailError(w, err)
+			return
 		}
+		emailWriteMu.Lock()
+		defer emailWriteMu.Unlock()
+		if a.Email == "" {
+			if err := checkDuplicateEmail(email, a.ID); err != nil {
+				writeEmailError(w, err)
+				return
+			}
+		}
+		if cookie != a.Cookie {
+			set("cookie", cookie)
+		}
+		set("email", email)
+		set("fail_count", 0)
+		set("last_ok_at", 0)
+		set("last_error", "")
+		// 核验期间如果原账号已被更换，不使用旧快照提交。
+		where += " AND cookie=? AND authuser=? AND email=?"
+		argsWhere = append(argsWhere, a.Cookie, a.AuthUser, a.Email)
 	}
 	if len(fields) > 0 {
-		if _, err := getDB().Exec("UPDATE accounts SET "+strings.Join(fields, ", ")+" WHERE id=?", append(args, a.ID)...); err != nil {
+		res, err := getDB().Exec("UPDATE accounts SET "+strings.Join(fields, ", ")+where, append(args, argsWhere...)...)
+		if err != nil {
 			writeJSON(w, 500, map[string]string{"error": "account update failed"})
+			return
+		}
+		if n, _ := res.RowsAffected(); replaced && n != 1 {
+			writeEmailError(w, errAccountChanged)
 			return
 		}
 	}
@@ -311,7 +359,7 @@ func handleAdminCookieSync(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 400, map[string]string{"error": "cookie 不能为空"})
 		return
 	}
-	res, err := accountSync(p.Label, p.AuthUser, cookie)
+	res, err := accountSyncContext(r.Context(), p.Label, p.AuthUser, cookie)
 	if err != nil {
 		writeJSON(w, 400, map[string]interface{}{"success": false, "error": err.Error()})
 		return

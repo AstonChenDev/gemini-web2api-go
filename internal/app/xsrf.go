@@ -1,6 +1,7 @@
 package app
 
 import (
+	"context"
 	"crypto/sha1"
 	"encoding/hex"
 	"errors"
@@ -53,7 +54,7 @@ const (
 // fetchAppTokensFn 便于测试替换。
 var fetchAppTokensFn = fetchAppTokens
 
-var snlm0eRe = regexp.MustCompile(`"SNlM0e":"([^"]{10,200})"`)
+var snlm0eRe = regexp.MustCompile(`"SNlM0e"\s*:\s*"([^"]{10,200})"`)
 
 // 上传要的两个页面参数，跟 XSRF token 同页取，省一次页面请求。
 var pushIDRe = regexp.MustCompile(`"qKIAYe":"([^"]{4,400})"`)
@@ -193,6 +194,10 @@ func appPageHeaders() map[string]string {
 // cookie 传空串就是匿名抓（页面照样返回，只是没有登录态字段）。
 // authuser>0 抓 /u/N/app，页面里的 token 才是第 N 个号的。
 func fetchAppPage(cookie string, authuser int, proxyURL string) ([]byte, error) {
+	return fetchAppPageContext(context.Background(), cookie, authuser, proxyURL)
+}
+
+func fetchAppPageContext(ctx context.Context, cookie string, authuser int, proxyURL string) ([]byte, error) {
 	pageURL := geminiBase(authuser) + "/app"
 	headers := appPageHeaders()
 	if cookie != "" {
@@ -201,7 +206,7 @@ func fetchAppPage(cookie string, authuser int, proxyURL string) ([]byte, error) 
 
 	var body []byte
 	if proxyURL != "" {
-		req, err := http.NewRequest("GET", pageURL, nil)
+		req, err := http.NewRequestWithContext(ctx, "GET", pageURL, nil)
 		if err != nil {
 			return nil, err
 		}
@@ -222,7 +227,7 @@ func fetchAppPage(cookie string, authuser int, proxyURL string) ([]byte, error) 
 			return nil, err
 		}
 	} else {
-		req, err := fhttp.NewRequest("GET", pageURL, nil)
+		req, err := fhttp.NewRequestWithContext(ctx, "GET", pageURL, nil)
 		if err != nil {
 			return nil, err
 		}
@@ -264,6 +269,10 @@ func fetchPageTokens(cookie string, authuser int, proxyURL string) (xsrfEntry, e
 	if err != nil {
 		return xsrfEntry{}, err
 	}
+	return parsePageTokens(body), nil
+}
+
+func parsePageTokens(body []byte) xsrfEntry {
 	e := xsrfEntry{fetched: time.Now()}
 	if m := snlm0eRe.FindSubmatch(body); m != nil {
 		e.token = string(m[1])
@@ -274,7 +283,7 @@ func fetchPageTokens(cookie string, authuser int, proxyURL string) (xsrfEntry, e
 	if p := pctxRe.FindSubmatch(body); p != nil {
 		e.pctx = string(p[1])
 	}
-	return e, nil
+	return e
 }
 
 // isXSRFError 判断上游 400 是不是 XSRF token 的问题。

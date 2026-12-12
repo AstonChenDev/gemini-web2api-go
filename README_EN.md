@@ -349,7 +349,7 @@ URL's content) is not implemented yet.
 - **Overview** — 24h KPIs, request volume / P50 latency dual-axis chart, per-model and per-proxy breakdowns, IP rate-limit usage, one-click connectivity check
 - **Requests** — request log (metadata only, no prompt/response content), status/model filters, pagination
 - **Proxy pool** — runtime CRUD, enable/disable, circuit breaker on repeated failures (each proxy is its own IP slot)
-- **Cookie pool** — Search by ID, label, note or proxy. Filter by status, sign-in warnings and proxy availability. Click the account name to view details, edit notes or replace credentials. Only masked summaries go back to the browser.
+- **Cookie pool** — Search by email, ID, label, note or proxy. Filter by status, sign-in warnings and proxy availability. Click the account name to view details, edit notes or replace credentials. The admin panel shows the identified email and credential summary. Full cookies stay on the server.
 - **System logs** — recent service logs (in-memory ring buffer, never written to disk), filterable by level and copyable; API `GET /admin/api/logs?format=text&tail=100`
 - **Settings** — runtime config form (saved settings take effect immediately), API key rotation, read-only view of deploy-time config
 - **About** — current and latest version plus a manual update check; when a newer release exists it shows the release notes, the Docker upgrade command and per-platform binary download links (the binary is never replaced automatically; upgrading is still up to you)
@@ -357,6 +357,11 @@ URL's content) is not implemented yet.
 HTML, styles, scripts and Chart.js ship in the binary for offline use.
 
 ### Managing cookie accounts
+
+- Import and Check read the current email from the selected Gemini sign-in page. Email, label and note are separate. Checks reuse one page request without model generation. Proxy limits apply and new accounts keep the first successful login route under strict binding.
+- Existing databases add `accounts.email` on startup and keep their labels. Filter by Missing email to identify individual accounts, selected accounts or the filtered list. Identification leaves health and enabled status unchanged. Retry later if the proxy is busy or the email is unavailable.
+- Bulk import accepts one cookie string per line or a JSON array of objects with `cookie` and optional `label`, `note` and `authuser`. Use Import cookie for a single browser export. Duplicate emails and identical sessions at the same account index report the existing ID. Existing duplicates are flagged and kept.
+- If an email has been verified, changing credentials or the account index requires a match. You can change both together if browser account order changed. If verification fails, the original credentials stay intact. Identify older accounts first or verify their identity manually if the prior email is unknown.
 
 - Attention covers sign-in failures, refused token renewals and missing key cookies. Check sign-in after a refused renewal. Renewal observations start when the service starts. The proxy column reports cooldowns and rate limits separately.
 - Checks, renewals and status changes report progress in each row. Select multiple accounts to run up to three actions at once. Stop queue cancels pending work only. Select failed lets you retry just those accounts.

@@ -9,6 +9,7 @@ import (
 // 扩展定时推 cookie：同会话更新、换会话按标签更新、都对不上才新建，账号序号分开算。
 func TestAccountSync(t *testing.T) {
 	resetSeedState(t)
+	mockAccountPage(t, nil)
 	v1 := "SID=a; SAPISID=e; __Secure-1PSID=f; __Secure-1PSIDTS=t1; OSID=o"
 	v2 := "SID=a; SAPISID=e; __Secure-1PSID=f; __Secure-1PSIDTS=t2; OSID=o"
 
@@ -73,6 +74,7 @@ func TestAccountSync(t *testing.T) {
 // 接口层：cookie 字段既可以是字符串，也可以直接是扩展导出的数组。
 func TestHandleAdminCookieSync(t *testing.T) {
 	resetSeedState(t)
+	mockAccountPage(t, nil)
 	body := `{"label":"me@gmail.com","authuser":0,"cookie":[
 	  {"domain":".google.com","name":"SAPISID","value":"e"},
 	  {"domain":".google.com","name":"__Secure-1PSID","value":"f"},

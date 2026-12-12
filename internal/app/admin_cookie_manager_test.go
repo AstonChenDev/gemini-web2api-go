@@ -35,6 +35,7 @@ func cookieManagerRequest(t *testing.T, method, path, body string, want int) map
 }
 
 func TestCookieManagerMutationReturnsSingleMaskedItem(t *testing.T) {
+	mockAccountPage(t, nil)
 	resetSeedState(t)
 	res := cookieManagerRequest(t, http.MethodPost, "", `{"label":"work","note":"A","cookie":"SAPISID=fake-private-value; SID=fixture; OSID=1","authuser":2}`, 200)
 	id := int64(res["id"].(float64))

@@ -104,6 +104,7 @@ CREATE TABLE IF NOT EXISTS kv (
 -- 请求时按 last_used_at 最久优先挑一个 enabled 的，天然轮转 + 分散单 IP 上限。
 CREATE TABLE IF NOT EXISTS accounts (
     id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    email         VARCHAR(320) NOT NULL DEFAULT '',
     label         TEXT NOT NULL DEFAULT '',      -- 用户可命名（一般填邮箱）
     cookie        TEXT NOT NULL,                 -- 完整 cookie 串 "k=v; k=v"
     status        TEXT NOT NULL DEFAULT 'enabled', -- enabled | disabled
@@ -174,11 +175,24 @@ func getDB() *dbx {
 		// authuser 列三种库的老库都要补：缺这一列时查账号的 SELECT 整条失败、池子直接空掉。
 		// 这句语法三种库通用，已有该列时报错忽略。
 		_, _ = conn.Exec(`ALTER TABLE accounts ADD COLUMN authuser INTEGER NOT NULL DEFAULT 0`)
+		if err := ensureAccountEmail(conn); err != nil {
+			fmt.Fprintf(os.Stderr, "[db] 账号邮箱字段初始化失败: %v\n", err)
+			os.Exit(1)
+		}
 		db = conn
 		dbw = &dbx{conn}
 		logf("[db] opened dialect=%d driver=%s", curDialect, driver)
 	})
 	return dbw
+}
+
+// 兼容已有的 SQLite、MySQL 和 PostgreSQL 库。旧标签保留原样，不当作已核实邮箱。
+func ensureAccountEmail(conn *sql.DB) error {
+	if rows, err := conn.Query("SELECT email FROM accounts WHERE 1=0"); err == nil {
+		return rows.Close()
+	}
+	_, err := conn.Exec("ALTER TABLE accounts ADD COLUMN email VARCHAR(320) NOT NULL DEFAULT ''")
+	return err
 }
 
 // Request rows ───────────────────────────────────────────────────────────────

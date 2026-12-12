@@ -4,7 +4,7 @@ const cookiePool = (() => {
   const esc = s => escapeHtml(String(s ?? ''));
   const root = () => currentPage==='cookies'?document.querySelector('#cookieManager'):null;
   const el = selector => root()?.querySelector(selector);
-  const label = a => a.label || tr('未命名账号','Unnamed account');
+  const label = a => a.email || a.label || tr('未命名账号','Unnamed account');
   const svg = path => `<svg aria-hidden="true" width="17" height="17" viewBox="0 0 24 24" stroke="currentColor" stroke-width="1.8" fill="none" stroke-linecap="round" stroke-linejoin="round">${path}</svg>`;
   const icons = {
     plus:svg('<path d="M5 12h14M12 5v14"/>'),
@@ -13,24 +13,25 @@ const cookiePool = (() => {
     edit:svg('<path d="m15 5 4 4M4 20l4.5-1L20 7.5a2.8 2.8 0 0 0-4-4L4.5 15Z"/>'),
     close:svg('<path d="m6 6 12 12m0-12L6 18"/>'),
   };
+  const duplicateEmails=new Set();
   const rows=new Map(), selected=new Set(), pending=new Map(), results=new Map();
   const pool=new Map(), routes=new Map(), versions=new Map();
   const filter={q:'',tab:'all',route:'',sort:'id'};
   let queue=[], running=0, batch=null, generation=0, syncID=0, syncTime=0, version=0;
   let visible=[], savedTop=0, syncing=false, syncError='', loaded=false;
   const title = action => ({
-    check:tr('检测','Check'), rotate:tr('保活','Renew'), enable:tr('启用','Enable'),
+    email:tr('补全邮箱','Identify email'), check:tr('检测','Check'), rotate:tr('保活','Renew'), enable:tr('启用','Enable'),
     disable:tr('停用','Disable'), edit:tr('编辑','Edit'), delete:tr('删除','Delete'),
     replace:tr('更新 Cookie','Replace cookie'), add:tr('导入 Cookie','Import cookie'),
   })[action];
   const tabs = () => ({
     all:tr('全部','All'), enabled:tr('已启用','Enabled'), attention:tr('需关注','Attention'),
-    unknown:tr('待检测','Unchecked'), disabled:tr('已停用','Disabled'),
+    missing:tr('待识别邮箱','Missing email'), unknown:tr('待检测','Unchecked'), disabled:tr('已停用','Disabled'),
   });
   const isOn = a => a.status==='enabled';
-  const needsReview = a => a.fail_count>0 || a.rotation==='rejected' || !a.has_osid || !a.has_1psidts;
+  const needsReview = a => duplicateEmails.has(a.email) || a.fail_count>0 || a.rotation==='rejected' || !a.has_osid || !a.has_1psidts;
   const matches = (a,key) => ({
-    all:true, enabled:isOn(a), attention:needsReview(a), unknown:a.health==='unknown', disabled:!isOn(a),
+    all:true, enabled:isOn(a), attention:needsReview(a), missing:!a.email, unknown:a.health==='unknown', disabled:!isOn(a),
   })[key];
   const routeTitle = a => !a.proxy_id ? tr('自动分配','Automatic') :
     `#${a.proxy_id} ${routes.get(a.proxy_id)?.name || a.proxy_name || ''}`.trim();
@@ -67,6 +68,7 @@ const cookiePool = (() => {
         <div class="cp-right">
           <span id="cpStamp"></span>
           <button class="cp-btn" data-action="sync">${icons.refresh}${tr('同步状态','Refresh')}</button>
+          <button class="cp-btn" data-action="importMany">${tr('批量导入','Bulk import')}</button>
           <button class="cp-btn cp-main" data-action="add">${icons.plus}${title('add')}</button>
         </div>
       </div>
@@ -74,7 +76,7 @@ const cookiePool = (() => {
         `<button data-tab="${k}">${v} <span>0</span></button>`).join('')}</div>
       <div class="cp-tools">
         <label class="cp-query">${icons.search}<input type="search" id="cpQuery" autocomplete="off"
-          placeholder="${tr('搜索标签、ID、备注或出口','Search name, ID, note or proxy')}" aria-label="${tr('搜索账号','Search accounts')}"></label>
+          placeholder="${tr('搜索邮箱、标签、ID、备注或出口','Search email, label, ID, note or proxy')}" aria-label="${tr('搜索账号','Search accounts')}"></label>
         <select id="cpRoute" aria-label="${tr('筛选出口','Filter by proxy')}"></select>
         <select id="cpSort" aria-label="${tr('排序','Sort')}">
           <option value="id">${tr('按账号 ID','Account ID')}</option>
@@ -89,7 +91,7 @@ const cookiePool = (() => {
           <colgroup><col class="cp-sel"><col><col class="cp-health"><col class="cp-route"><col class="cp-last"><col class="cp-actions"></colgroup>
           <thead><tr>
             <th><input id="cpAll" type="checkbox" aria-label="${tr('全选筛选结果','Select all results')}"></th>
-            <th>${tr('账号 / 备注','Account / Note')}</th><th>${tr('账号状态','Status')}</th>
+            <th>${tr('邮箱 / 标签 / 备注','Email / Label / Note')}</th><th>${tr('账号状态','Status')}</th>
             <th>${tr('绑定出口','Proxy')}</th><th>${tr('最近成功 / 操作','Success / Action')}</th>
             <th>${tr('操作','Actions')}</th>
           </tr></thead>
@@ -100,7 +102,8 @@ const cookiePool = (() => {
       <div class="cp-footer">
         <div id="cpSelection">
           <span id="cpCountText"></span><b id="cpChosen" hidden></b>
-          ${['check','rotate','enable','disable'].map(k=>`<button hidden class="cp-text" data-batch="${k}">${title(k)}</button>`).join('')}
+          <button hidden class="cp-text" data-action="fillEmails"></button>
+          ${['email','check','rotate','enable','disable'].map(k=>`<button hidden class="cp-text" data-batch="${k}">${title(k)}</button>`).join('')}
           <button hidden class="cp-text" data-action="unselect">${tr('取消选择','Clear')}</button>
         </div>
         <div id="cpJobs" role="status" aria-live="polite">
@@ -121,7 +124,13 @@ const cookiePool = (() => {
       headers:{'Content-Type':'application/json'},body:body===undefined?undefined:JSON.stringify(body)});
     if (r.status===401 && session===generation) renderLogin();
     const data=await r.json().catch(()=>null);
-    if (!r.ok || !data || data.error) throw new Error(t(data?.error || `HTTP ${r.status}`));
+    if (!r.ok || !data || data.error) {
+      const message = data?.existing_id ? tr(`账号已存在于 #${data.existing_id}，请在原账号中更新 Cookie`,`Already imported as #${data.existing_id}. Update that account instead.`)
+        : data?.code==='identity_mismatch' ? tr(data.error,'The account does not match. Check the selected account index.')
+        : data?.code==='email_unverified' ? tr(data.error,'Unable to verify the email. Original credentials kept.')
+        : t(data?.error || `HTTP ${r.status}`);
+      throw new Error(message);
+    }
     return data;
   }
   async function sync() {
@@ -187,7 +196,7 @@ const cookiePool = (() => {
     };
     return [...pool.values()].filter(a=>matches(a,filter.tab) &&
       (!filter.route || (filter.route==='busy'?limited(a):String(a.proxy_id)===filter.route)) &&
-      (!q || [a.label, a.note, '#'+a.id, routeTitle(a)].some(v=>v?.toLowerCase().includes(q)))).sort(cmp[filter.sort]);
+      (!q || [a.email, a.label, a.note, '#'+a.id, routeTitle(a)].some(v=>v?.toLowerCase().includes(q)))).sort(cmp[filter.sort]);
   }
 
 
@@ -197,7 +206,10 @@ const cookiePool = (() => {
     const via = a.proxy_id ? routes.get(a.proxy_id) : null;
     const last = outcome?.text || (a.last_error?.includes('no SNlM0e')?tr('登录态失效，请更新 Cookie','Sign-in expired'):a.last_error) || (a.rotation==='limited' ? tr('续期限流','Renewal rate limited') : '');
     const secondary = !isOn(a) ? tr('已停用','Disabled') : tone==='good' ? tr('已启用','Enabled') : hint;
-    const note = ['#'+id, a.authuser ? '/u/'+a.authuser : '', a.note].filter(Boolean).join(' · ');
+    const alias = a.email && a.label && a.email.toLowerCase()!==a.label.toLowerCase() ? a.label : '';
+    const note = ['#'+id, a.authuser ? '/u/'+a.authuser : '', alias, a.note].filter(Boolean).join(' · ');
+    const duplicate = duplicateEmails.has(a.email);
+    row.dataset.duplicate=String(duplicate);
     const toggle = isOn(a) ? 'disable' : 'enable';
     const focus = row.contains(document.activeElement) ? document.activeElement.dataset.action : null;
     row.dataset.id = id;
@@ -207,7 +219,11 @@ const cookiePool = (() => {
     row.innerHTML = `
       <td><input type="checkbox" data-action="select" aria-label="${tr('选择','Select')} #${id}" ${selected.has(id)?'checked':''}></td>
       <td><button data-action="details" class="cp-name" title="${esc(label(a))}">${esc(label(a))}</button>
-        <div class="cp-sub" title="${esc(note)}">${esc(note)}</div></td>
+        <div class="cp-meta">
+          ${!a.email?`<button class="cp-identify" data-action="email" title="${title('email')}" ${op?'disabled':''}>${tr('识别邮箱','Identify')}</button>`:''}
+          ${duplicate?`<span class="cp-duplicate">${tr('重复邮箱','Duplicate')}</span>`:''}
+          <span class="cp-sub" title="${esc(note)}">${esc(note)}</span>
+        </div></td>
       <td><span class="cp-status ${!isOn(a)&&tone==='good'?'neutral':tone}">${!isOn(a)&&tone==='good'?tr('已停用','Disabled'):state}</span>
         <div class="cp-sub" title="${esc(a.last_error || hint)}">${!isOn(a)&&tone==='good'?tr('不参与轮转','Excluded'):esc(secondary)}</div></td>
       <td><span class="cp-clip" title="${esc(routeTitle(a))}">${esc(routeTitle(a))}</span>
@@ -227,6 +243,13 @@ const cookiePool = (() => {
   function reconcile(all=false, changedID=null, resetScroll=false) {
     if (!root()) return;
     const tbody=el('tbody'), list=el('.cp-list'), top=list.scrollTop;
+    duplicateEmails.clear();
+    const seen=new Set();
+    for (const a of pool.values()) {
+      if (!a.email) continue;
+      if (seen.has(a.email)) duplicateEmails.add(a.email);
+      seen.add(a.email);
+    }
     const accounts=visibleAccounts();
     const ids=new Set(accounts.map(a=>a.id));
     for (const [id,row] of rows) if (!ids.has(id)) { row.remove(); rows.delete(id); }
@@ -242,7 +265,7 @@ const cookiePool = (() => {
       let row=rows.get(a.id);
       const fresh=!row;
       if (!row) { row=document.createElement('tr'); rows.set(a.id,row); }
-      if (fresh || all || a.id===changedID) paint(a,row);
+      if (fresh || all || a.id===changedID || row.dataset.duplicate!==String(duplicateEmails.has(a.email))) paint(a,row);
       if (row!==before) tbody.insertBefore(row,before);
       before=row.nextElementSibling;
     }
@@ -256,7 +279,7 @@ const cookiePool = (() => {
   }
   function showPending(row,job) {
     row.setAttribute('aria-busy','true');
-    for (const b of row.querySelectorAll('.cp-row-actions button')) b.disabled=true;
+    for (const b of row.querySelectorAll('.cp-row-actions button, .cp-identify')) b.disabled=true;
     const result=row.querySelector('.cp-result');
     result.className='cp-sub cp-result busy';
     result.title=title(job.action)+(job.queued?tr('排队中',' queued'):tr('中…','…'));
@@ -279,9 +302,14 @@ const cookiePool = (() => {
     el('#cpCountText').textContent=tr(`显示 ${visible.length} / ${pool.size} 个账号`,`Showing ${visible.length} of ${pool.size}`);
     el('#cpChosen').hidden=!n;
     el('#cpChosen').textContent=tr(`已选 ${n} 个`,`${n} selected`);
+    const missing=visible.filter(id=>!pool.get(id).email && !pending.has(id));
+    const fill=el('[data-action=fillEmails]');
+    fill.hidden=!!n || !missing.length || busy;
+    fill.textContent=tr(`补全邮箱 (${missing.length})`,`Identify missing (${missing.length})`);
+    el('[data-action=importMany]').disabled=busy;
     for (const b of root().querySelectorAll('[data-batch]')) {
       b.hidden=!n;
-      b.disabled=busy;
+      b.disabled=busy || (b.dataset.batch==='email' && !missing.some(id=>selected.has(id)));
     }
     el('[data-action=unselect]').hidden=!n;
     el('#cpJobs').hidden=!batch && !pending.size;
@@ -299,7 +327,8 @@ const cookiePool = (() => {
     const done=total-remaining-cancelled;
     el('#cpProgress').textContent=busy?tr(`批量${title(action)} ${done}/${total}`,`${title(action)} ${done}/${total}`):
       tr(`${title(action)}成功 ${done-failed.size}`, `${title(action)} · ${done-failed.size} succeeded`);
-    el('[data-action=failures]').textContent=tr(`选中失败项 (${failed.size})`,`Select failed (${failed.size})`);
+    if (batch.unverified) el('#cpProgress').textContent+=tr(` · 待识别 ${batch.unverified}`,` · ${batch.unverified} pending`);
+    el('[data-action=failures]').textContent=action==='add'?tr(`未导入 (${failed.size})`,`Skipped (${failed.size})`):tr(`选中失败项 (${failed.size})`,`Select failed (${failed.size})`);
     el('#cpCancelled').textContent=tr(`已取消 ${cancelled}`,`${cancelled} cancelled`);
   }
   function remove(id) {
@@ -351,6 +380,7 @@ const cookiePool = (() => {
     footer();
   }
   async function execute(job) {
+    if (job.action==='add') return importOne(job);
     const {id,action}=job, path='cookies/'+id;
     const status=['enable','disable'].includes(action);
     try {
@@ -370,6 +400,7 @@ const cookiePool = (() => {
       }
       if (!d.item) throw new Error(tr('请同步确认最新状态','Refresh to confirm'));
       const text=status ? (action==='enable'?tr('已启用','Enabled'):tr('已停用','Disabled')) :
+        action==='email' ? tr('已识别邮箱','Email identified') :
         action==='check' ? tr('登录有效','Signed in')+` · ${d.took_ms} ms` :
         d.refreshed?.length ? tr('保活成功','Renewed') : tr('无需刷新','No changes');
       const detail=[t(d.detail || ''),d.proxy_name,d.next_sec?tr(`建议 ${d.next_sec} 秒后再保活`,`Next renewal in ${d.next_sec}s`):''].filter(Boolean).join(' · ');
@@ -385,15 +416,89 @@ const cookiePool = (() => {
       if (!job.batch && !rows.has(id) && root()) flash('#'+id+' '+msg);
     }
   }
-  async function bulk(action) {
+  // 批量输入与单份 Cookie-Editor 数组明确分开。仅在排队期间持有待提交的凭证。
+  function parseImports(text) {
+    const raw=text.trim();
+    if (!raw) throw new Error(tr('请粘贴待导入账号','Paste accounts first'));
+    let items;
+    if (raw.startsWith('[')) {
+      try { items=JSON.parse(raw); } catch { throw new Error(tr('请检查 JSON 数组格式','Invalid JSON array')); }
+    } else {
+      items=raw.split(/\r?\n/).map(s=>s.trim()).filter(Boolean);
+    }
+    if (!items.length) throw new Error(tr('列表为空','Empty list'));
+    return items.map((v,i)=>{
+      const record=typeof v==='string'?{cookie:v}:v;
+      const cookie=record?.cookie;
+      const parsed=parseCookieInput(typeof cookie==='string'?cookie:JSON.stringify(cookie));
+      const authuser=parseAuthUser(record?.authuser);
+      if (!parsed.cookie || !parseCookieStr(parsed.cookie).SAPISID || authuser===null) {
+        throw new Error(tr(`第 ${i+1} 项缺少有效 Cookie 或账号序号错误。单个浏览器导出文件请用「导入 Cookie」。`,
+          `Entry ${i+1} has an invalid cookie or index. For a single browser export, use Import cookie.`));
+      }
+      return {cookie:parsed.cookie,authuser,label:String(record.label||''),note:String(record.note||'')};
+    });
+  }
+  async function importMany() {
     if (batch?.remaining) return;
-    const eligible=id=>pool.has(id) && !pending.has(id) && !(action==='enable' && isOn(pool.get(id))) &&
+    const session=generation;
+    const items=await buildModal({
+      title:tr('批量导入账号','Bulk import accounts'),wide:true,
+      desc:tr('每行一串 Cookie，或粘贴包含多个账号的 JSON 数组。按邮箱跳过重复项，无法识别的会标为待识别。','One cookie string per line or a JSON array of accounts. Duplicate emails are skipped. Unidentified accounts are marked pending.'),
+      bodyHTML:`<textarea rows="8" spellcheck="false" autocomplete="off" aria-label="Cookies" placeholder='[{"cookie":"SAPISID=…; OSID=…","label":"A","authuser":0}]'></textarea>
+        <div class="cp-preview"></div>`,
+      submitText:tr('开始导入','Start import'),
+      onReady:box=>{
+        box.classList.add('cp-import');
+        const input=box.querySelector('textarea'), preview=box.querySelector('.cp-preview');
+        input.oninput=()=>{
+          try {
+            const list=parseImports(input.value);
+            const missing=list.filter(a=>!parseCookieStr(a.cookie).OSID).length;
+            preview.textContent=tr(`共 ${list.length} 个账号，${missing} 个缺少 OSID`,`${list.length} accounts, ${missing} missing OSID`);
+          } catch(e) {preview.textContent=input.value.trim()?e.message:'';}
+        };
+      },
+      onSubmit:box=>{
+        try {return parseImports(box.querySelector('textarea').value);}
+        catch(e) {return {error:e.message};}
+      },
+    });
+    if (!items || session!==generation || batch?.remaining) return;
+    batch={action:'add',total:items.length,remaining:items.length,failed:new Set(),cancelled:0,issues:[],unverified:0};
+    items.forEach((body,i)=>queue.push({id:-(i+1),action:'add',body,batch,session}));
+    pump();
+  }
+  async function importOne(job) {
+    const group=job.batch;
+    try {
+      const d=await request('cookies','POST',job.body);
+      if (job.session!==generation) return;
+      if (!d.item) throw new Error(tr('请同步确认','Refresh to confirm'));
+      remember(d.item);
+      if (!d.item.email) group.unverified++;
+      if (root()) routeOptions();
+    } catch(e) {
+      if (job.session!==generation) return;
+      group.failed.add(job.id);
+      group.issues.push({index:-job.id,message:e.message});
+    } finally { delete job.body; }
+  }
+  function importReport(group) {
+    return buildModal({title:tr('未导入的账号','Skipped accounts'),submitText:tr('关闭','Close'),
+      bodyHTML:`<ol class="cp-report">${group.issues.slice().sort((a,b)=>a.index-b.index).map(item=>
+        `<li value="${item.index}">${esc(item.message)}</li>`).join('')}</ol>`});
+  }
+  async function bulk(action, targets=selected) {
+    if (batch?.remaining) return;
+    const eligible=id=>pool.has(id) && !pending.has(id) && !(action==='email' && pool.get(id).email) && !(action==='enable' && isOn(pool.get(id))) &&
       !(action==='disable' && !isOn(pool.get(id)));
-    const ids=[...selected].filter(eligible);
+    const ids=[...targets].filter(eligible);
     if (!ids.length) return flash(tr('所选账号正在处理或已是目标状态','No selected accounts need this change'));
     if (!await modalConfirm({
       title:tr(`批量${title(action)} ${ids.length} 个账号`,`${title(action)} ${ids.length} accounts`),
-      desc:tr('仅处理当前选中的适用账号。最多同时执行 3 项，可停止尚未开始的任务。','Only eligible selections will run, up to three at a time. You can stop queued tasks.'),
+      desc:action==='email' ? tr('仅查询缺少邮箱的账号。每个账号读取一次登录页，不发起模型对话，不改变启停或鉴权失败次数。','Only accounts missing an email will be checked. One page request per account, without generating content or changing account health.') :
+        tr('仅处理当前选中的适用账号。最多同时执行 3 项，可停止尚未开始的任务。','Only eligible selections will run, up to three at a time. You can stop queued tasks.'),
       confirmText:tr('开始','Start'),
     })) return;
     const jobs=ids.filter(eligible);
@@ -429,6 +534,7 @@ const cookiePool = (() => {
     const keyNames=a.key_cookies || [];
     const keyMissing=['OSID','__Secure-1PSID','__Secure-1PSIDTS','SAPISID'].filter(k=>!keyNames.includes(k));
     const facts=[
+      [tr('登录邮箱','Login email'),a.email || tr('待识别','Unknown')],
       [tr('最近成功','Last success'),date(a.last_ok_at)], [tr('最近使用','Last used'),date(a.last_used_at)],
       [tr('凭证续期','Token renewal'),renewal ? shortDate(a.rotation_at)+' · '+renewal : tr('暂无记录','No record')],
       [tr('绑定出口','Proxy'),routeTitle(a)+' · '+routeState(a)],
@@ -442,6 +548,7 @@ const cookiePool = (() => {
       <div class="cp-body">
         ${message?`<div class="cp-info ${outcome.kind}">${esc(message)}</div>`:''}
         ${a.last_error?`<div class="cp-info bad">${esc(a.last_error)}</div>`:''}
+        ${duplicateEmails.has(a.email)?`<div class="cp-info warn">${tr('同邮箱账号','Same email')} ${[...pool.values()].filter(b=>b.id!==id && b.email===a.email).map(b=>'#'+b.id).join(', ')}</div>`:''}
         <dl>${facts.map(([k,v])=>`<dt>${k}</dt><dd>${esc(v)}</dd>`).join('')}</dl>
         ${keyMissing.length?`<div class="cp-info warn">${tr('缺少','Missing')} ${esc(keyMissing.join(', '))}</div>`:''}
         <details><summary>${tr('查看已保存的关键项名称','Show stored key names')}</summary><small>${esc(keyNames.join(' · ') || '—')}</small></details>
@@ -512,7 +619,7 @@ const cookiePool = (() => {
       if (!result.item) throw new Error(tr('请同步确认最新状态','Refresh to confirm'));
       const a=result.item;
       remember(a);
-      const text=action==='edit'?tr('已保存','Saved'):id?tr('凭证已提交','Cookie submitted'):tr('已导入','Imported');
+      const text=action==='edit'?tr('已保存','Saved'):!a.email?tr('已保存 · 邮箱待识别','Saved · Email pending'):id?tr('凭证已更新','Cookie replaced'):tr('已导入','Imported');
       results.set(a.id,{kind:'good',text,at:Date.now()/1000});
       if (root()) {
         routeOptions();
@@ -559,18 +666,21 @@ const cookiePool = (() => {
         case 'clear': return clearFilter();
         case 'unselect': return select([...selected],false);
         case 'select': return select([id],button.checked);
+        case 'fillEmails': return bulk('email',visible);
+        case 'importMany': return importMany();
         case 'add': return addCookieAcct();
         case 'details': case 'edit': return details(id,action==='edit');
         case 'stop': return stop();
         case 'dismiss': batch=null; return footer();
         case 'failures':
           if (!batch) return;
+          if (batch.action==='add') return importReport(batch);
           clearFilter();
           select([...selected],false);
           select([...batch.failed].filter(i=>pool.has(i)),true);
           rows.get([...selected][0])?.scrollIntoView({block:'center'});
           return;
-        case 'check': case 'rotate': case 'enable': case 'disable': return enqueue(id,action);
+        case 'email': case 'check': case 'rotate': case 'enable': case 'disable': return enqueue(id,action);
       }
     };
     sync();
@@ -580,7 +690,7 @@ const cookiePool = (() => {
     rows.clear();
   }
   function reset() {
-    generation++; syncID++;
+    generation++; syncID++; duplicateEmails.clear();
     for (const m of [pool,routes,rows,selected,pending,results,versions]) m.clear();
     queue=[]; visible=[]; batch=null; loaded=syncing=false; syncTime=savedTop=running=0; syncError='';
     Object.assign(filter,{tab:'all',route:'',sort:'id',q:''});

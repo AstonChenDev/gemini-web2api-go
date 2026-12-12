@@ -1301,12 +1301,14 @@ async function addCookieAcct(existing = null) {
   await buildModal({
     title: existing ? (en ? 'Replace cookie #' : '更新 Cookie #') + existing.id : '导入 Cookie',
     wide: true,
-    desc: existing ? escapeHtml(en ? `Replace the sign-in for ${existing.label || '#' + existing.id}. Keep the name, notes, proxy and enabled state. Verify the account before saving.` :
-      `请核对登录账号 ${existing.label || '#' + existing.id}。更新后保留标签、备注、绑定出口和启停状态，需重新检测。`) : '在已登录的 <code>https://gemini.google.com</code> 页面用 Cookie-Editor 之类的扩展 <b>Export → JSON</b>，整段粘到下面即可。',
+    desc: existing ? escapeHtml(en ? (existing.email ? `The new sign-in must match ${existing.email}. An unsuccessful verification keeps the original credentials.` : 'No verified email yet. Identify the original account first or confirm the identity yourself.') :
+      (existing.email ? `新凭证必须匹配 ${existing.email}。核对失败会保留原凭证，账号设置不变。` :
+       `账号 #${existing.id} 尚未识别邮箱，无法自动核对原账号。请先补全邮箱或自行确认登录身份。`)) :
+      (en ? 'Email is detected on import. Duplicates are skipped and missing addresses can be filled in later.' : '导入时自动识别登录邮箱，同一邮箱不会重复添加。暂时无法识别时可稍后补全。'),
     bodyHTML: `
       <div class="field">
         <label>标签</label>
-        <input data-name="label" type="text" placeholder="例如账号邮箱，可留空" />
+        <input data-name="label" type="text" placeholder="可选，例如工作组 A" />
         <div class="hint">仅用于面板里区分账号，不参与请求。</div>
       </div>
 
@@ -1335,7 +1337,8 @@ async function addCookieAcct(existing = null) {
     submitText: existing ? (en ? 'Replace cookie' : '更新 Cookie') : '导入',
     onReady: (overlay) => {
       overlay.classList.add('cp-import');
-      if (existing) for (const name of ['label','authuser','note']) {
+      if (existing) overlay.querySelector('[data-name=authuser]').value = String(existing.authuser || 0);
+      if (existing) for (const name of ['label','note']) {
         overlay.querySelector(`[data-name="${name}"]`).closest('.field').hidden = true;
       }
       const ta = overlay.querySelector('[data-name=cookie]');
@@ -1396,9 +1399,11 @@ async function addCookieAcct(existing = null) {
       if (submit.disabled) return false;
       const caption = submit.textContent;
       submit.disabled = true;
-      submit.textContent = en ? 'Saving…' : '保存中…';
+      submit.textContent = en ? 'Verifying email…' : '正在识别邮箱…';
       try {
-        await cookiePool.save(existing?.id || 0, existing ? { cookie } : { label, cookie, note, authuser }, existing ? 'replace' : 'add');
+        const body = existing ? { cookie } : { label, cookie, note, authuser };
+        if (existing && authuser !== existing.authuser) body.authuser = authuser;
+        await cookiePool.save(existing?.id || 0, body, existing ? 'replace' : 'add');
         return true;
       } catch(e) {
         submit.disabled = false;
@@ -2442,7 +2447,7 @@ const I18N_EN = {
   '账号序号要填 0 到 9 的整数': 'Account index must be a whole number from 0 to 9',
   '账号邮箱': 'Account email',
   '可留空': 'Optional',
-  '例如账号邮箱，可留空': 'e.g. account email, optional',
+  '可选，例如工作组 A': 'Optional, e.g. team A',
   '删除 Cookie': 'Delete Cookie',
   '退出后需要重新输入管理员 token 才能进来。服务本身不受影响，API 照常提供。': 'After logging out you must re-enter the admin token to get back in. The service itself is unaffected and the API keeps serving.',
   '退出': 'Log out',
@@ -2604,7 +2609,7 @@ const I18N_HTML_EN = {
   '改这些本来就要重启进程，所以放在 <code>docker-compose.yml</code> 里管， 不做成网页表单——凭证也不该经过浏览器。':
     'Changing these requires restarting the process, so they are managed in <code>docker-compose.yml</code> rather than web forms — credentials should never traverse the browser.',
 
-  '在已登录的 <code>https://gemini.google.com</code> 页面用 Cookie-Editor 之类的扩展 <b>Export → JSON</b>，整段粘到下面即可。':
+  '导入时自动识别登录邮箱，同一邮箱不会重复添加。暂时无法识别时可稍后补全。':
     'On a signed-in <code>https://gemini.google.com</code> page, use an extension such as Cookie-Editor to <b>Export → JSON</b> and paste the whole thing below.',
 
   '不是 gemini.google.com 的项（youtube.com、accounts.google.com 等）会自动丢掉。 也认 <code>{"SID": "...", ...}</code> 对象、Playwright storageState、DevTools「复制为 cURL」和普通的 <code>k=v; k=v</code> 串。 建议用 Firefox 导出（Chrome 新版本的会话绑在设备上，续不了）。':
