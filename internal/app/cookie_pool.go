@@ -527,6 +527,12 @@ func pickCookieAccount() (*CookieAccount, bool) {
 // 轮转会让大约一半请求撞上坏号 —— 表现就是"成功率莫名其妙很低"，而每次失败
 // 看起来都像是上游的问题。
 func pickCookieAccountExcept(skip map[int64]bool) (*CookieAccount, bool) {
+	return pickCookieAccountIf(skip, nil)
+}
+
+// 按轮转顺序只扫描一次，只给通过筛选的账号更新 last_used_at。
+// accept 在挑号锁内运行，只能检查内存中的出口、占用限流名额，不能发网络请求。
+func pickCookieAccountIf(skip map[int64]bool, accept func(*CookieAccount) bool) (*CookieAccount, bool) {
 	pickMu.Lock()
 	defer pickMu.Unlock()
 	// 健康的排前面，同样健康的按最久未用轮转。
@@ -547,9 +553,10 @@ func pickCookieAccountExcept(skip map[int64]bool) (*CookieAccount, bool) {
 			&a.CreatedAt, &a.LastUsedAt, &a.LastOkAt, &a.LastError, &a.FailCount, &a.ProxyID, &a.AuthUser); err != nil {
 			continue
 		}
-		if skip[a.ID] {
+		if skip[a.ID] || (accept != nil && !accept(&a)) {
 			continue
 		}
+		rows.Close()
 		_, _ = getDB().Exec(`UPDATE accounts SET last_used_at=? WHERE id=?`, time.Now().Unix(), a.ID)
 		return &a, true
 	}

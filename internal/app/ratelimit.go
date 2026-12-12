@@ -60,7 +60,7 @@ func getSlot(proxyID int64) *ipSlot {
 //	"concurrent" — 已达瞬时并发上限
 //	"rpm"        — 每分钟超限
 //	"rph"        — 每小时超限
-func trySlotAcquire(proxyID int64) (bool, string) {
+func trySlotAcquire(proxyID int64, trial bool) (bool, string) {
 	s := getSlot(proxyID)
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -72,20 +72,28 @@ func trySlotAcquire(proxyID int64) (bool, string) {
 	s.minuteWin = pruneTimestamps(s.minuteWin, cutMin)
 	s.hourWin = pruneTimestamps(s.hourWin, cutHour)
 
-	if rtCfg().PerIPConcurrent > 0 && s.inflight >= rtCfg().PerIPConcurrent {
-		return false, "concurrent"
-	}
-	if rtCfg().PerIPRPM > 0 && len(s.minuteWin) >= rtCfg().PerIPRPM {
-		return false, "rpm"
-	}
-	if rtCfg().PerIPRPH > 0 && len(s.hourWin) >= rtCfg().PerIPRPH {
-		return false, "rph"
+	if reason := s.blocked(rtCfg(), trial); reason != "" {
+		return false, reason
 	}
 
 	s.inflight++
 	s.minuteWin = append(s.minuteWin, now)
 	s.hourWin = append(s.hourWin, now)
 	return true, ""
+}
+
+// 调度和概览共用判断。调用方已持锁并清理过期记录。
+func (s *ipSlot) blocked(cfg RuntimeConfig, trial bool) string {
+	if (trial && s.inflight > 0) || (cfg.PerIPConcurrent > 0 && s.inflight >= cfg.PerIPConcurrent) {
+		return "concurrent"
+	}
+	if cfg.PerIPRPM > 0 && len(s.minuteWin) >= cfg.PerIPRPM {
+		return "rpm"
+	}
+	if cfg.PerIPRPH > 0 && len(s.hourWin) >= cfg.PerIPRPH {
+		return "rph"
+	}
+	return ""
 }
 
 // slotRelease 释放并发计数（窗口计数自然过期，不在这里清）。
@@ -100,73 +108,89 @@ func slotRelease(proxyID int64) {
 
 // SlotUsage admin UI 看用量用。
 type SlotUsage struct {
-	ProxyID   int64 `json:"proxy_id"`
-	Inflight  int   `json:"inflight"`
-	RPM       int   `json:"rpm"`
-	RPH       int   `json:"rph"`
-	LimitConc int   `json:"limit_concurrent"`
-	LimitRPM  int   `json:"limit_rpm"`
-	LimitRPH  int   `json:"limit_rph"`
+	ProxyID   int64  `json:"proxy_id"`
+	Inflight  int    `json:"inflight"`
+	RPM       int    `json:"rpm"`
+	RPH       int    `json:"rph"`
+	LimitConc int    `json:"limit_concurrent"`
+	LimitRPM  int    `json:"limit_rpm"`
+	LimitRPH  int    `json:"limit_rph"`
+	State     string `json:"state"`
+	RetryAt   int64  `json:"retry_at"`
 }
 
-func slotUsage(proxyID int64) SlotUsage {
-	s := getSlot(proxyID)
+// 时间戳恰好等于窗口起点时仍计入使用量，因此需要再等一秒。
+// 调低配置后可能已超出多次，要等到足够多的旧记录退出窗口。
+func windowReadyAt(win []int64, limit int, seconds int64) int64 {
+	if limit <= 0 || len(win) < limit {
+		return 0
+	}
+	return win[len(win)-limit] + seconds + 1
+}
+
+func slotUsage(p Proxy, cfg RuntimeConfig, now int64) SlotUsage {
+	s := getSlot(p.ID)
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	now := time.Now().Unix()
 	s.minuteWin = pruneTimestamps(s.minuteWin, now-60)
 	s.hourWin = pruneTimestamps(s.hourWin, now-3600)
-	return SlotUsage{
-		ProxyID:   proxyID,
-		Inflight:  s.inflight,
-		RPM:       len(s.minuteWin),
-		RPH:       len(s.hourWin),
-		LimitConc: rtCfg().PerIPConcurrent,
-		LimitRPM:  rtCfg().PerIPRPM,
-		LimitRPH:  rtCfg().PerIPRPH,
+	u := SlotUsage{
+		ProxyID: p.ID, Inflight: s.inflight, RPM: len(s.minuteWin), RPH: len(s.hourWin),
+		LimitConc: cfg.PerIPConcurrent, LimitRPM: cfg.PerIPRPM, LimitRPH: cfg.PerIPRPH,
 	}
-}
-
-// allSlotUsage 返回所有 slot 的用量快照（直连 + 全部代理）。
-// allSlotUsage 列出当前**可被调度到**的所有 IP slot，包括一次都还没用过的。
-//
-// 只返回 slots map 里已存在的是不够的：那个 map 是首次用到时才懒创建的，
-// 服务刚重启时是空的，面板上「距离封禁红线」会整块空白——而那恰恰是部署时
-// 最该盯的一屏。这里按 acquireSlot 的同一套规则枚举：配了代理就只列代理
-// （代理存在时不会退回直连），否则列直连。
-func allSlotUsage() []SlotUsage {
-	seen := map[int64]bool{}
-	var ids []int64
-
-	proxyMu.RLock()
-	for _, p := range proxyCache {
-		if p.Enabled {
-			ids = append(ids, p.ID)
-			seen[p.ID] = true
+	trial := p.FailCount >= proxyFailThreshold
+	at := p.retryAt(cfg.ProxyCooldownMin)
+	switch {
+	case !p.Enabled:
+		u.State = "disabled"
+		return u
+	case at < 0:
+		u.State = "manual"
+		return u
+	case at > now:
+		u.State, u.RetryAt = "cooling", at
+	case trial && s.inflight > 0:
+		u.State = "probing"
+	default:
+		u.State = s.blocked(cfg, trial)
+		if u.State == "" {
+			u.State = "ready"
+			if trial {
+				u.State = "trial"
+			}
 		}
 	}
-	hasProxies := len(ids) > 0
-	proxyMu.RUnlock()
+	u.RetryAt = max(u.RetryAt, windowReadyAt(s.minuteWin, cfg.PerIPRPM, 60),
+		windowReadyAt(s.hourWin, cfg.PerIPRPH, 3600))
+	return u
+}
 
-	if !hasProxies {
-		ids = append(ids, 0)
-		seen[0] = true
+// 保留停用出口的历史用量，但不把它们或未启用的直连算作空闲容量。
+func allSlotUsage() []SlotUsage {
+	cfg := rtCfg()
+	proxies := listProxies()
+	byID := make(map[int64]Proxy, len(proxies))
+	for _, p := range proxies {
+		if p.Enabled {
+			byID[p.ID] = p
+		}
 	}
-
-	// 已有计数但已从池中移除/禁用的 slot 也带上，否则它的用量会凭空消失
+	if len(proxies) == 0 || cfg.FallbackDirect {
+		byID[0] = Proxy{Enabled: true}
+	}
 	slotsMu.RLock()
 	for id := range slots {
-		if !seen[id] && (hasProxies == (id != 0)) {
-			ids = append(ids, id)
+		if _, ok := byID[id]; !ok && id != 0 {
+			byID[id] = Proxy{ID: id}
 		}
 	}
 	slotsMu.RUnlock()
-
-	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
-	out := make([]SlotUsage, 0, len(ids))
-	for _, id := range ids {
-		out = append(out, slotUsage(id))
+	now := time.Now().Unix()
+	out := make([]SlotUsage, 0, len(byID))
+	for _, p := range byID {
+		out = append(out, slotUsage(p, cfg, now))
 	}
+	sort.Slice(out, func(i, j int) bool { return out[i].ProxyID < out[j].ProxyID })
 	return out
 }
 

@@ -20,12 +20,16 @@ type Proxy struct {
 	LastUsed  int64  `json:"last_used"`
 	LastError string `json:"last_error"`
 	CreatedAt int64  `json:"created_at"`
+
+	// 仅本进程能确定本轮全是空响应/超时。重启后旧记录按完整冷却处理。
+	transientDelayMin int
 }
 
 var (
-	proxyMu     sync.RWMutex
-	proxyCache  []Proxy
-	proxyCursor uint64
+	proxyWriteMu sync.Mutex // 串行化数据库结果与缓存刷新，读侧不等数据库 I/O
+	proxyMu      sync.RWMutex
+	proxyCache   []Proxy
+	proxyCursor  uint64
 )
 
 // loadProxies 从 DB 刷新内存里的代理列表。
@@ -35,10 +39,13 @@ var (
 // 完全不查（遍历中断当成正常读完）。两者都会让 proxyCache 变短甚至变空，而
 // acquireSlot 用 len(proxyCache)==0 判断"没配代理池"，于是**池子一空就退回直连**
 // —— 部署者的真实 IP 直接暴露给上游，日志上只看到偶发的直连请求。
-//
-// 这条路径每个请求都会走（recordProxyResult 结束就调），而 WAL 模式下并发
-// UPDATE 期间 rows.Next() 完全可能返回 SQLITE_BUSY，所以"偶发"就是这么来的。
 func loadProxies() {
+	proxyWriteMu.Lock()
+	defer proxyWriteMu.Unlock()
+	loadProxiesLocked()
+}
+
+func loadProxiesLocked() {
 	rows, err := getDB().Query(`SELECT id, name, url, enabled, weight, fail_count,
         COALESCE(last_used,0), COALESCE(last_error,''), created_at FROM proxies ORDER BY id`)
 	if err != nil {
@@ -63,6 +70,17 @@ func loadProxies() {
 		return
 	}
 	proxyMu.Lock()
+	// 定时重读不应把短冷却变回两小时。手动重置、替换地址等变化不继承旧状态。
+	prev := make(map[int64]Proxy, len(proxyCache))
+	for _, p := range proxyCache {
+		prev[p.ID] = p
+	}
+	for i, p := range list {
+		old := prev[p.ID]
+		if old.URL == p.URL && old.FailCount == p.FailCount && old.LastUsed == p.LastUsed && old.LastError == p.LastError {
+			list[i].transientDelayMin = old.transientDelayMin
+		}
+	}
 	proxyCache = list
 	proxyMu.Unlock()
 }
@@ -70,25 +88,23 @@ func loadProxies() {
 // 连续失败到这个次数就把代理熔断，等冷却期过了再放回池子。
 const proxyFailThreshold = 5
 
-// proxyUsable 判断这条代理现在能不能用。
-//
-// 熔断不是永久除名：被 Google 拦掉的出口实测 106-121 分钟就自动恢复，而旧写法
-// 只认 fail_count<5，一旦超了就再也选不中，也就永远等不到一次成功把 fail_count
-// 清零 —— 只能去面板手动重置。冷却期从 last_used（也就是最后一次尝试）算起，
-// 放回去再失败一次就重新计时。
-//
-// cooldownMin<=0 表示关掉冷却，退回"熔断即永久除名"的旧行为。
-func proxyUsable(p Proxy, now int64, cooldownMin int) bool {
-	if !p.Enabled {
-		return false
-	}
+// 返回 Unix 秒。0 表示无需等待，-1 表示须手动重置。
+func (p Proxy) retryAt(cooldownMin int) int64 {
 	if p.FailCount < proxyFailThreshold {
-		return true
+		return 0
 	}
 	if cooldownMin <= 0 {
-		return false
+		return -1
 	}
-	return now-p.LastUsed >= int64(cooldownMin)*60
+	if p.transientDelayMin > 0 {
+		cooldownMin = min(cooldownMin, p.transientDelayMin)
+	}
+	return p.LastUsed + int64(cooldownMin)*60
+}
+
+func proxyUsable(p Proxy, now int64, cooldownMin int) bool {
+	at := p.retryAt(cooldownMin)
+	return p.Enabled && at >= 0 && now >= at
 }
 
 // kv 里记迁移/播种状态的键。
@@ -279,7 +295,7 @@ func pickProxyPreferring(preferID int64) (Proxy, bool, string) {
 	if preferID > 0 {
 		for _, p := range pool {
 			if p.ID == preferID {
-				if ok, reason := trySlotAcquire(p.ID); ok {
+				if ok, reason := trySlotAcquire(p.ID, p.FailCount >= proxyFailThreshold); ok {
 					return p, true, ""
 				} else {
 					addReason(reason)
@@ -292,7 +308,7 @@ func pickProxyPreferring(preferID int64) (Proxy, bool, string) {
 	start := atomic.AddUint64(&proxyCursor, 1) - 1
 	for i := 0; i < len(pool); i++ {
 		p := pool[(int(start)+i)%len(pool)]
-		if ok, reason := trySlotAcquire(p.ID); ok {
+		if ok, reason := trySlotAcquire(p.ID, p.FailCount >= proxyFailThreshold); ok {
 			return p, true, ""
 		} else {
 			addReason(reason)
@@ -301,41 +317,84 @@ func pickProxyPreferring(preferID int64) (Proxy, bool, string) {
 	return Proxy{}, false, blockedReason
 }
 
-// recordProxyResult 回写一次请求的结果，并同步更新内存里那一条。
-//
-// 只改内存里的那一条，不整表重读：这个函数每个请求都会调，重读一次就是一次全表
-// SELECT，而它自己刚发起过 UPDATE —— 高并发下正是这对读写在 WAL 上撞出 SQLITE_BUSY，
-// 也就是代理池被读空、请求退回直连的触发条件。
-//
-// 代价是内存里的 FailCount++ 和 DB 的 fail_count+1 各算各的，别的进程直接改库会
-// 让两边漂移。单进程持有这个库，重启也会从 DB 重新加载，可以接受。
-func recordProxyResult(id int64, success bool, errStr string) {
-	if id == 0 {
+// proxyAttempts 聚合一次生成内部的重试。空响应和超时在最终失败时只计一次；
+// HTTP 拒绝、连接错误等仍逐次记录，后续空响应不能把它们降为短冷却。
+type proxyAttempts struct {
+	proxy        Proxy
+	transientErr error
+	hardFailure  bool
+}
+
+func (a *proxyAttempts) limit() int {
+	if a.proxy.FailCount >= proxyFailThreshold {
+		return 1 // 冷却结束后的一次试用不做内部重试
+	}
+	return rtCfg().RetryAttempts
+}
+
+// cause 为传输层错误；空响应时 cause 为 nil、status 为 200。
+func (a *proxyAttempts) failed(status int, cause, detail error) {
+	if a.proxy.ID == 0 || errors.Is(cause, errUpstreamFailureReply) || errors.Is(cause, errIdleTimeout) {
 		return
 	}
-	now := time.Now().Unix()
-	if success {
-		_, _ = getDB().Exec(`UPDATE proxies SET fail_count=0, last_used=?, last_error='' WHERE id=?`, now, id)
-	} else {
-		_, _ = getDB().Exec(`UPDATE proxies SET fail_count=fail_count+1, last_used=?, last_error=? WHERE id=?`,
-			now, errStr, id)
+	if (status == 200 && cause == nil) || ((status == 0 || status == 200) && isUpstreamTimeout(cause)) {
+		a.transientErr = detail
+		return
 	}
+	a.hardFailure = true
+	recordProxyResult(a.proxy, detail, false)
+}
+
+func (a *proxyAttempts) finishFailure() {
+	if !a.hardFailure && a.transientErr != nil {
+		recordProxyResult(a.proxy, a.transientErr, true)
+	}
+}
+
+// 连续五个请求都因空响应或超时失败，先等五分钟；仅在试用失败时翻倍。
+// 已在途的并发请求同时失败时，不能把同一轮冷却连续翻倍。
+func (p *Proxy) updateHealth(now int64, failure error, transient, trial bool) {
+	p.LastUsed = now
+	if failure == nil {
+		p.FailCount, p.LastError, p.transientDelayMin = 0, "", 0
+		return
+	}
+	switch {
+	case !transient:
+		p.transientDelayMin = 0
+	case p.FailCount == 0:
+		p.transientDelayMin = 5
+	case trial && p.transientDelayMin > 0:
+		p.transientDelayMin = min(2*p.transientDelayMin, 10080)
+	}
+	p.FailCount++
+	p.LastError = failure.Error()
+}
+
+func recordProxyResult(picked Proxy, failure error, transient bool) {
+	if picked.ID == 0 {
+		return
+	}
+	proxyWriteMu.Lock()
+	defer proxyWriteMu.Unlock()
 	proxyMu.Lock()
+	var next Proxy
 	for i := range proxyCache {
-		if proxyCache[i].ID != id {
-			continue
+		p := &proxyCache[i]
+		if p.ID == picked.ID && p.URL == picked.URL {
+			p.updateHealth(time.Now().Unix(), failure, transient, picked.FailCount >= proxyFailThreshold)
+			next = *p
+			break
 		}
-		proxyCache[i].LastUsed = now
-		if success {
-			proxyCache[i].FailCount = 0
-			proxyCache[i].LastError = ""
-		} else {
-			proxyCache[i].FailCount++
-			proxyCache[i].LastError = errStr
-		}
-		break
 	}
 	proxyMu.Unlock()
+	if next.ID == 0 {
+		return // 在途期间已被删除或换了地址
+	}
+	if _, err := getDB().Exec(`UPDATE proxies SET fail_count=?, last_used=?, last_error=? WHERE id=?`,
+		next.FailCount, next.LastUsed, next.LastError, next.ID); err != nil {
+		logf("[proxy] 出口 #%d 健康状态写回失败: %v", next.ID, err)
+	}
 }
 
 // CRUD ───────────────────────────────────────────────────────────────────────
@@ -420,9 +479,11 @@ func proxyDelete(id int64) error {
 }
 
 func proxyResetFailures(id int64) error {
+	proxyWriteMu.Lock()
+	defer proxyWriteMu.Unlock()
 	_, err := getDB().Exec(`UPDATE proxies SET fail_count=0, last_error='' WHERE id=?`, id)
 	if err == nil {
-		loadProxies()
+		loadProxiesLocked()
 	}
 	return err
 }
@@ -471,6 +532,7 @@ func pickBoundProxy(id int64) (p Proxy, ok bool, reason string, bound bool) {
 		return Proxy{}, false, "", false
 	}
 	proxyMu.RLock()
+	defer proxyMu.RUnlock()
 	var found *Proxy
 	for i := range proxyCache {
 		if proxyCache[i].ID == id {
@@ -479,14 +541,13 @@ func pickBoundProxy(id int64) (p Proxy, ok bool, reason string, bound bool) {
 			break
 		}
 	}
-	proxyMu.RUnlock()
 	if found == nil || !found.Enabled {
 		return Proxy{}, false, "", false
 	}
 	if !proxyUsable(*found, time.Now().Unix(), rtCfg().ProxyCooldownMin) {
 		return *found, false, "cooling", true
 	}
-	if ok, reason := trySlotAcquire(found.ID); !ok {
+	if ok, reason := trySlotAcquire(found.ID, found.FailCount >= proxyFailThreshold); !ok {
 		return *found, false, reason, true
 	}
 	return *found, true, "", true

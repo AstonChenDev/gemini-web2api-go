@@ -421,7 +421,7 @@ func acquireSlot(preferProxyID int64) (Proxy, bool, error) {
 		// 默认**不退回直连** —— 配了代理池就意味着不想让上游看到本机 IP，
 		// 悄悄直连等于把这个前提废掉，而且日志上只是几条普通请求，很难发现。
 		// 要可用性优先于隐藏 IP 的部署可以打开 fallback_direct。
-		if ok, reason := trySlotAcquire(0); ok {
+		if ok, reason := trySlotAcquire(0, false); ok {
 			logf("[proxy] 代理池无可用出口，本次退回直连（fallback_direct 已开）")
 			return Proxy{}, true, nil
 		} else {
@@ -430,7 +430,7 @@ func acquireSlot(preferProxyID int64) (Proxy, bool, error) {
 	}
 
 	// 2. 没配代理池 → 用直连 slot（id=0）
-	if ok, reason := trySlotAcquire(0); ok {
+	if ok, reason := trySlotAcquire(0, false); ok {
 		return Proxy{}, true, nil // ProxyID=0 表示直连
 	} else {
 		return Proxy{}, false, &RateLimitError{Reason: reason, ProxyID: 0}
@@ -576,40 +576,59 @@ func streamGenerateWithFiles(prompt, latest string, mc ModelConfig, pending []pe
 	return res, err
 }
 
+// 只在真正拿到出口后把账号记为已用。严格绑定下按原顺序换号，满载的出口
+// 只检查一次，避免在整池繁忙时为每个候选账号反复查库和写回时间戳。
+func acquireGenerationSlot(mc ModelConfig, hasAttachment bool, exclude map[int64]bool) (*CookieAccount, map[int64]bool, Proxy, error) {
+	if mc.PinAccountID > 0 {
+		a := accountByID(mc.PinAccountID)
+		if a == nil || a.Status != "enabled" {
+			return nil, exclude, Proxy{}, &pinnedAccountError{ID: mc.PinAccountID}
+		}
+		p, _, err := acquireSlot(a.ProxyID)
+		return a, exclude, p, err
+	}
+	if !anonFirstEligible(mc, hasAttachment) {
+		var picked Proxy
+		var slotErr error
+		busy := make(map[int64]bool)
+		acct, skip, err := pickAccountForModelIf(mc, exclude, func(a *CookieAccount) bool {
+			if busy[a.ProxyID] {
+				return false
+			}
+			// 只有严格绑定拒绝时才有必要继续查下一个出口。
+			var bound *RateLimitError
+			if slotErr != nil && (!errors.As(slotErr, &bound) || !bound.Bound) {
+				return false
+			}
+			var ok bool
+			picked, ok, slotErr = acquireSlot(a.ProxyID)
+			if !ok {
+				busy[a.ProxyID] = true
+			}
+			return ok
+		})
+		if slotErr != nil {
+			return nil, skip, Proxy{}, slotErr
+		}
+		if acct != nil || err != nil {
+			return acct, skip, picked, err
+		}
+	}
+	p, _, err := acquireSlot(0)
+	return nil, exclude, p, err
+}
+
 func streamGenerateOnce(prompt, latest string, mc ModelConfig, pending []pendingUpload,
 	onDelta, onReasoning func(string), exclude map[int64]bool) (*StreamResult, error) {
 	var files []fileRef
 
-	// 先挑号，再按它上次绑的出口挑代理 —— 同一个账号要尽量固定从同一个 IP 出去，
-	// 否则一个号在几十个出口之间跳，在 Google 眼里就是账号共享的特征。
-	//
-	// 挑号排在 acquireSlot 之前不违反「取 XSRF 必须走正式出口」：挑号只读库、
-	// 不发请求，真正发请求的是下面的 getXSRF，它在拿到 slot 之后。
-	// #20 匿名优先：不需要登录态能力时不占用 cookie 账号，走匿名省额度（见 anonFirstEligible）。
-	// 带附件（图/视频）时不能走匿名——下面 uploadBytes 那段会因 cookieStr=="" 直接报错。
-	var acct *CookieAccount
-	skip := exclude
-	if mc.PinAccountID > 0 {
-		a := accountByID(mc.PinAccountID)
-		if a == nil || a.Status != "enabled" {
-			return &StreamResult{}, &pinnedAccountError{ID: mc.PinAccountID}
-		}
-		acct = a
-	} else if !anonFirstEligible(mc, len(pending) > 0) {
-		a, s, err := pickAccountForModel(mc, exclude)
-		if err != nil {
-			return &StreamResult{}, err
-		}
-		acct, skip = a, s
+	acct, skip, picked, slotErr := acquireGenerationSlot(mc, len(pending) > 0, exclude)
+	if slotErr != nil {
+		return &StreamResult{}, slotErr
 	}
-	preferProxy := int64(0)
-	if acct != nil {
-		preferProxy = acct.ProxyID
-	}
+	defer releaseSlot(picked.ID)
 
 	// 出错时也要把「用了哪个号 / 哪个出口」带回去，否则失败记录里全是空白。
-	// picked 是拿到 slot 之后才填的，闭包捕获它，后面每次 attrib 都带上当时的出口。
-	var picked Proxy
 	var cookieID int64
 	var cookieLabel string
 	attrib := func(err error) (*StreamResult, error) {
@@ -619,37 +638,10 @@ func streamGenerateOnce(prompt, latest string, mc ModelConfig, pending []pending
 		}, err
 	}
 
-	// 通过限流器拿一个 slot（代理或直连）。所有 slot 满 → 直接 429。
-	p, slotOK, slotErr := acquireSlot(preferProxy)
-	// strict_proxy_binding：这个号绑的出口用不上，就换一个号（它有自己的出口），不换 IP。
-	// 换不到号就报绑定出口不可用（429），不能落到 pickAccountForModel 的「全池降级」那个错。
-	var bindErr *RateLimitError
-	if !slotOK && acct != nil && mc.PinAccountID == 0 && errors.As(slotErr, &bindErr) && bindErr.Bound {
-		busy := map[int64]bool{}
-		for id := range skip {
-			busy[id] = true
-		}
-		for !slotOK && errors.As(slotErr, &bindErr) && bindErr.Bound {
-			busy[acct.ID] = true
-			next, ok := pickCookieAccountExcept(busy)
-			if !ok {
-				break
-			}
-			acct = next
-			p, slotOK, slotErr = acquireSlot(acct.ProxyID)
-		}
-		skip = busy
-	}
-	if !slotOK {
-		return attrib(slotErr)
-	}
-	picked = p
-	defer releaseSlot(picked.ID) // picked.ID=0 表示直连 slot
-
 	// picked.URL 为空 = 直连 slot。代理只有代理池一个入口，没有别的兜底出口了
 	// （原来那个「静态代理」字段已并进池子，见 seedProxiesFromConfig）。
 	proxyURL := picked.URL
-	pickedOK := picked.ID > 0 // 是否真用了代理池里的代理
+	attempts := proxyAttempts{proxy: picked}
 
 	// 取 XSRF token。一个 cookie 失效不该让整个请求失败：当前号取不到就换下一个，
 	// 最多试 maxCookieTries 个。不这么做的话，池子里 2 个号坏 1 个就会让大约一半
@@ -722,12 +714,10 @@ func streamGenerateOnce(prompt, latest string, mc ModelConfig, pending []pending
 		for id := range tried {
 			next[id] = true
 		}
-		acct, _ = pickCookieAccountExcept(next) // 取不到时返回 nil，循环自然结束
-		// 严格绑定：出口已经定了，绑在别的出口上的号不能借用这个出口。
-		for acct != nil && strictBoundElsewhere(acct, picked.ID) {
-			next[acct.ID] = true
-			acct, _ = pickCookieAccountExcept(next)
-		}
+		// 出口已经确定，跳过被严格绑定到别处的号。
+		acct, _ = pickCookieAccountIf(next, func(a *CookieAccount) bool {
+			return !strictBoundElsewhere(a, picked.ID)
+		})
 	}
 	if lastCookieErr != nil && cookieStr == "" {
 		if mc.PinAccountID > 0 {
@@ -963,7 +953,7 @@ func streamGenerateOnce(prompt, latest string, mc ModelConfig, pending []pending
 		HexID: mc.HexID, Mode: mode, Think: mc.thinkWire(),
 		Cookie: cookieStr, SAPISID: sapisid, AuthUser: authUser,
 	}
-	for attempt := 0; attempt < rtCfg().RetryAttempts; attempt++ {
+	for attempt, limit := 0, attempts.limit(); attempt < limit; attempt++ {
 		var statusCode int
 		var raw []byte
 		var ttfb int64
@@ -993,11 +983,7 @@ func streamGenerateOnce(prompt, latest string, mc ModelConfig, pending []pending
 		}
 		if err != nil {
 			lastErr = err
-			// 出错话术不记进代理健康度：匿名直连也一样出，跟出口无关，算进去会误熔断。
-			// 空闲超时同理不记：首字节已经到了（出口通的），是上游开流后自己卡住，不是出口的锅。
-			if pickedOK && !errors.Is(err, errUpstreamFailureReply) && !errors.Is(err, errIdleTimeout) {
-				recordProxyResult(picked.ID, false, err.Error())
-			}
+			attempts.failed(statusCode, err, lastErr)
 			// 已经往客户端吐过内容就不能重试，否则会重复（思考链也算吐过）。
 			if tracker.emitted != "" || rtracker.emitted != "" {
 				break
@@ -1006,8 +992,8 @@ func streamGenerateOnce(prompt, latest string, mc ModelConfig, pending []pending
 				logf("上游超时，retry_on_timeout 关着，不再重试: %v", err)
 				break
 			}
-			if attempt < rtCfg().RetryAttempts-1 {
-				logf("retry %d/%d: %v", attempt+1, rtCfg().RetryAttempts, err)
+			if attempt < limit-1 {
+				logf("retry %d/%d: %v", attempt+1, limit, err)
 				time.Sleep(time.Duration(rtCfg().RetryDelaySec) * time.Second)
 			}
 			continue
@@ -1030,13 +1016,11 @@ func streamGenerateOnce(prompt, latest string, mc ModelConfig, pending []pending
 			}
 			lastErr = fmt.Errorf("upstream HTTP %d: %s", statusCode, truncate(string(raw), 200))
 			lastStatus = statusCode
-			if pickedOK {
-				recordProxyResult(picked.ID, false, lastErr.Error())
-			}
+			attempts.failed(statusCode, nil, lastErr)
 			if tracker.emitted != "" || rtracker.emitted != "" {
 				break
 			}
-			if attempt < rtCfg().RetryAttempts-1 {
+			if attempt < limit-1 {
 				time.Sleep(time.Duration(rtCfg().RetryDelaySec) * time.Second)
 			}
 			continue
@@ -1055,16 +1039,12 @@ func streamGenerateOnce(prompt, latest string, mc ModelConfig, pending []pending
 		// exists, treat it as accepted and let fetchMediaArtifacts poll hNvQHb.
 		if !hasContentFrame(string(raw)) && !videoAccepted(mc.Tool, string(raw)) {
 			lastErr = fmt.Errorf("upstream returned no content frame (raw %d bytes)", len(raw))
-			if pickedOK {
-				// 记进代理健康度：1155 跟出口质量强相关（干净出口 60+ 次 0 发生，
-				// 脏出口一天约 9 次），连续踩中说明这个出口该歇了。
-				recordProxyResult(picked.ID, false, lastErr.Error())
-			}
+			attempts.failed(statusCode, nil, lastErr)
 			if tracker.emitted != "" || rtracker.emitted != "" {
 				break
 			}
-			if attempt < rtCfg().RetryAttempts-1 {
-				logf("retry %d/%d: 空响应（无内容帧，%d 字节）", attempt+1, rtCfg().RetryAttempts, len(raw))
+			if attempt < limit-1 {
+				logf("retry %d/%d: 空响应（无内容帧，%d 字节）", attempt+1, limit, len(raw))
 				time.Sleep(time.Duration(rtCfg().RetryDelaySec) * time.Second)
 			}
 			continue
@@ -1075,15 +1055,13 @@ func streamGenerateOnce(prompt, latest string, mc ModelConfig, pending []pending
 			if tracker.emitted != "" || rtracker.emitted != "" {
 				break
 			}
-			if attempt < rtCfg().RetryAttempts-1 {
-				logf("retry %d/%d: %v", attempt+1, rtCfg().RetryAttempts, lastErr)
+			if attempt < limit-1 {
+				logf("retry %d/%d: %v", attempt+1, limit, lastErr)
 				time.Sleep(time.Duration(rtCfg().RetryDelaySec) * time.Second)
 			}
 			continue
 		}
-		if pickedOK {
-			recordProxyResult(picked.ID, true, "")
-		}
+		recordProxyResult(picked, nil, false)
 		markCookieByStatus(cookieID, 200, "")
 		result := &StreamResult{
 			Emitted:          tracker.emitted,
@@ -1143,6 +1121,7 @@ func streamGenerateOnce(prompt, latest string, mc ModelConfig, pending []pending
 		return result, nil
 	}
 	if lastErr != nil {
+		attempts.finishFailure()
 		markCookieByStatus(cookieID, lastStatus, lastErr.Error())
 	}
 	return attrib(lastErr)

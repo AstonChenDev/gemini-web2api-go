@@ -489,6 +489,8 @@ func handleAdminUsage(w http.ResponseWriter, r *http.Request) {
 			"limit_concurrent": u.LimitConc,
 			"limit_rpm":        u.LimitRPM,
 			"limit_rph":        u.LimitRPH,
+			"state":            u.State,
+			"retry_at":         u.RetryAt,
 		})
 	}
 	writeJSON(w, 200, map[string]interface{}{"items": out})

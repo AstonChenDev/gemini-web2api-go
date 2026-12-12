@@ -485,7 +485,7 @@ Saving takes effect **immediately**, no restart. Values live in the database and
 | Firefox fingerprint (`firefox_fingerprint`) | experimental, off by default. When on, requests pose as Firefox: on direct connections the TLS handshake uses a Firefox fingerprint, the UA becomes Firefox, and Chrome-only `Sec-CH-UA` headers are dropped. Recommended together with cookies exported from Firefox. Through a proxy the TLS layer can't change (see [Fingerprint simulation](#fingerprint-simulation)), only the headers do |
 | Gemini `bl` version | upstream frontend build id, change it here when it expires |
 | Follow `bl` automatically (`gemini_bl_auto`) | fetches the latest build id from the `/app` page every 6 hours; if that fails or looks wrong, the pinned value above is used |
-| Breaker cooldown (`proxy_cooldown_min`) | how long a proxy rests after 5 consecutive failures before it returns to the pool, default 120 minutes (blocked exits were measured to recover in 106-121 minutes). 0 = never auto-recover; reset it on the Proxy pool page |
+| Breaker cooldown (`proxy_cooldown_min`) | Full cooldown, 120 minutes by default. For empty replies and timeouts only, start at five minutes and double up to this limit. Set to 0 to require manual reset. |
 | Fall back to direct when no proxy is available (`fallback_direct`) | off by default: when every proxy is full or tripped, return an error so the host IP is never exposed upstream. On: availability first, but the upstream sees the host's real exit |
 | Strict account-to-proxy binding (`strict_proxy_binding`) | off by default: when an account's bound proxy is full or cooling down, it switches to another exit and rebinds. On: another account is used instead and the exit never changes; if no account can go out it returns 429, so an account always leaves from the same IP. Deleting or disabling a proxy still allows rebinding |
 | Fall back to anonymous when the cookie is dead (`fallback_anon`) | off by default: return an error so you notice right away that the account needs replacing. On: keep going, but login-only models are silently downgraded to 3.5 Flash-Lite and the reasoning chain disappears |
@@ -621,7 +621,10 @@ Supported proxy schemes:
 
 **Scheduling rules**:
 - Once any proxy is configured, requests **never fall back to a direct connection** (so a full pool can't end up burning the host IP; turn on `fallback_direct` if availability matters more)
-- 5 consecutive failures trip the circuit breaker; the proxy returns automatically after `proxy_cooldown_min` (default 120 minutes), or reset it from the panel
+- Single-turn generation checks accounts in rotation order. With strict binding, a busy proxy is checked once per selection, and only the account that receives a slot gets a new last-used timestamp.
+- Five consecutive failures trip the breaker. Empty replies and timeouts count at most once per generation. Success clears the streak. If every failure was of these types, the initial wait is five minutes, doubling on each failed trial up to `proxy_cooldown_min`. Other faults such as HTTP rejections count per attempt and use the full cooldown. After restart, existing trips use the full cooldown because the failure history is incomplete.
+- After cooldown, one regular request can try the proxy. Success restores normal concurrency. No background requests are sent for trials. Binding and all rate limits still apply. Zero cooldown requires manual reset.
+- The dashboard shows local egress capacity. Entries in `GET /admin/api/usage` include `state` and `retry_at`, the earliest retry time in Unix seconds, or 0 if no timer applies. Actual availability also depends on accounts and in-flight requests.
 - All proxies full → HTTP 429 (no Google quota consumed; retry once a slot frees up)
 - All proxies disabled or cooling down → HTTP 502 `proxy_unavailable` (not a rate limit; wait for the cooldown or check the proxies)
 

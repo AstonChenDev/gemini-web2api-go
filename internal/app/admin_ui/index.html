@@ -12,7 +12,7 @@
      靠底色反差和 16px 圆角分离——满屏描边会让页面变成一堆盒子，这是最不像
      Gemini 的做法。侧栏与页面同色、无分隔线，可折叠；选中态是 Material 3 的
      secondary-container(#D3E3FD) 配 #0B57D0。
-     品牌三色（蓝→紫→粉）全站只出现在一个地方：那条封禁红线轨道。 */
+     品牌三色（蓝→紫→粉）全站只出现在一个地方：出口用量进度条。 */
   :root {
     --g-blue: #4285F4;
     --g-purple: #9B72CB;
@@ -298,28 +298,20 @@
   .cfg-actions { display: flex; gap: 8px; align-items: center; margin-top: 20px;
                  padding-top: 16px; border-top: 1px solid var(--outline-soft); }
 
-  /* ── signature：距离封禁红线 ─────────────────────────────────────────
-     实测单出口打 80-180 次后被 Google 重定向到 sorry 页，轨道取下沿 80。
-     这个区间是本项目独有的知识，也是部署时唯一真正要盯的东西——所以它是
-     面板主角，放首屏右栏与趋势图齐平。三色渐变全站只用在这一条轨道上。 */
+  .slot-summary { display:flex; flex-wrap:wrap; align-items:baseline; gap:6px 14px; font-size:12px; color:var(--muted); }
+  .slot-summary strong { color:var(--text); font-size:14px; }
+  .slot-summary b { color:var(--text); font-variant-numeric:tabular-nums; }
   .slot { padding: 13px 0; border-bottom: 1px solid var(--outline-soft); }
   .slot:first-of-type { padding-top: 2px; }
   .slot:last-child { border-bottom: none; padding-bottom: 2px; }
   .slot-head { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; }
   .slot-name { font-size: 13.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .slot-count { font-family: var(--mono); font-size: 11.5px; color: var(--muted);
-                white-space: nowrap; font-variant-numeric: tabular-nums; }
-  .slot-count b { color: var(--text); font-size: 15px; font-weight: 500; }
   .track { position: relative; height: 6px; border-radius: var(--r-pill);
            background: var(--surface-press); margin-top: 9px; overflow: hidden; }
   .track .fill { position: absolute; inset: 0 auto 0 0; border-radius: var(--r-pill);
                  background: var(--g-sweep); background-size: 300px 100%;
                  transition: width .45s cubic-bezier(.2,0,0,1); }
-  .redline { position: absolute; top: -3px; bottom: -3px; width: 2px;
-             background: var(--fail); opacity: .9; }
   .slot-note { margin-top: 7px; font-size: 11.5px; color: var(--muted); }
-  .slot-note.warn { color: var(--warn); }
-  .slot-note.danger { color: var(--fail); font-weight: 500; }
   .slot-scroll { max-height: 262px; overflow-y: auto; }
 
   /* ── 图表 ───────────────────────────────────────────────────────────── */
@@ -388,9 +380,33 @@
 <body>
 <div id="app"></div>
 <script>
-// 单出口能打多少次的实测区间是 80-180，取下沿当参考线。
-// 它不是一条硬线：能打多少主要看连接复用和出口质量，而平缓节奏几乎打不满。
-const BAN_LINE = 80;
+// 只展示本地调度器能确认的容量。零并发的出口也可能在冷却或已用尽小时额度。
+function renderSlotCapacity(items) {
+  const states = {
+    ready: '可接单', trial: '可试用一次', probing: '试用中', cooling: '冷却中',
+    rph: '小时已满', rpm: '分钟已满', concurrent: '并发已满', manual: '需手动重置', disabled: '已禁用',
+  };
+  const enabled = items.filter(u => u.state !== 'disabled');
+  const active = u => u.state === 'ready' || u.state === 'trial';
+  const summary = Object.keys(states).map(k => {
+    const n = enabled.filter(u => u.state === k).length;
+    return n ? `<span><span>${states[k]}</span> <b>${n}</b></span>` : '';
+  }).join('');
+  const rows = [...items].sort((a,b) => Number(active(b)) - Number(active(a))).map(u => {
+    const pct = u.limit_rph ? Math.min(u.rph * 100 / u.limit_rph, 100) : 0;
+    const when = u.retry_at > 0 ? ` · <span>最早</span> ${fmt.ts(u.retry_at)}` : '';
+    return `<div class="slot">
+      <div class="slot-head">
+        <span class="slot-name">${escapeHtml(t(u.name))}</span>
+        <span class="badge ${active(u) ? 'ok' : 'muted'}">${states[u.state] || '—'}</span>
+      </div>
+      ${u.limit_rph ? `<div class="track"><div class="fill" style="width:${pct}%"></div></div>` : ''}
+      <div class="slot-note">并发 ${u.inflight}/${u.limit_concurrent || '∞'} · RPM ${u.rpm}/${u.limit_rpm || '∞'} · RPH ${u.rph}/${u.limit_rph || '∞'}${when}</div>
+    </div>`;
+  }).join('');
+  return `<div class="slot-summary"><strong><span>有余量</span> ${enabled.filter(active).length} / ${enabled.length}</strong>${summary}</div>
+    <div class="slot-scroll">${rows || '<div class="empty">还没有任何请求经过</div>'}</div>`;
+}
 
 const api = async (path, opts = {}) => {
   const r = await fetch(path, { credentials: 'include', ...opts,
@@ -441,48 +457,13 @@ const pages = {
 
         <div class="stack">
         <div class="panel">
-          <h2>距离封禁红线
+          <h2>出口容量
             <span class="controls"><button onclick="refreshPage()">刷新</button></span>
           </h2>
-          <div class="slot-scroll">
-            ${(usage.items || []).map(u => {
-              const rph = u.rph || 0;
-              const limit = u.limit_rph || 0;
-              const pct = Math.min(rph / BAN_LINE * 100, 100);
-              const limitPct = limit ? Math.min(limit / BAN_LINE * 100, 100) : null;
-              const left = Math.max(BAN_LINE - rph, 0);
-              let noteCls = '', note = `还能再打约 ${left} 次`;
-              if (rph >= BAN_LINE) { noteCls = 'danger'; note = '已越过红线，随时可能被拦'; }
-              else if (rph >= BAN_LINE * 0.75) { noteCls = 'warn'; note = `接近红线，只剩约 ${left} 次`; }
-              else if (rph === 0) { note = '本小时还没有请求'; }
-              return `<div class="slot">
-                <div class="slot-head">
-                  <span class="slot-name">${escapeHtml(t(u.name))}</span>
-                  <span class="slot-count"><b>${rph}</b> / ${BAN_LINE}</span>
-                </div>
-                <div class="track">
-                  <div class="fill" style="width:${pct}%"></div>
-                  ${limitPct !== null ? `<div class="redline" style="left:${limitPct}%"
-                    title="本地 RPH 限额 ${limit}"></div>` : ''}
-                </div>
-                <div class="slot-note ${noteCls}">${note} · 并发 ${u.inflight}/${u.limit_concurrent || '∞'}
-                  · RPM ${u.rpm}/${u.limit_rpm || '∞'} · RPH ${rph}/${u.limit_rph || '∞'}</div>
-              </div>`;
-            }).join('') || '<div class="empty">还没有任何请求经过</div>'}
-          </div>
+          ${renderSlotCapacity(usage.items || [])}
           <details class="note" style="margin:12px 0 0">
-            <summary>这条线是怎么来的</summary>
-            <div class="body">
-              实测单个出口打 <b>80-180 次</b>后会被 Google 重定向到 <code>sorry/index</code>，
-              轨道取的是这个区间的<b>下沿</b>。区间这么宽是因为它主要由连接策略和出口质量
-              决定：同样并发 10，复用连接池能打到 172/177，每次新建连接只有 106/109；
-              静态 IP 上到过 188。<br><br>
-              <b>它不是一条硬线。</b>节奏才是关键 —— 10 次/分钟平缓地打，连打 800 次、
-              跨 110 分钟一次没被拦。所以这条轨道是保守参考，不是"到了就会挂"。<br><br>
-              被拦之后是硬拦（封后 20 分钟内 60 次探测 0 成功），106-121 分钟自动恢复。
-              红竖线是本地 RPH 限额的位置，超了直接返回 429 而不去消耗 Google 配额。
-              要放大产能就在「代理池」加代理，每个代理是独立 slot。
-            </div>
+            <summary>怎样判断出口能否接单</summary>
+            <div class="body">进度条显示滚动一小时内的本地用量。最早时间只考虑冷却和频率限制，届时仍需有并发空位及可用账号。冷却结束后先放行一个正常请求，成功后恢复并发。</div>
           </details>
         </div>
 
@@ -650,15 +631,7 @@ const pages = {
         </h2>
         <details class="note">
           <summary>每个代理是一个独立 IP slot</summary>
-          <div class="body">
-            每个代理享有独立的并发 / RPM / RPH 配额，<b>配越多代理，总容量线性放大</b>。
-            请求会自动找有空位的代理，都满则返回 HTTP 429。失败 5 次自动熔断，
-            「重置」可手动恢复。<br><br>
-            注意：配了至少一个代理后<b>默认不会再退回直连</b>，避免代理满了把主机 IP 也打爆；
-            要可用性优先可以在「设置」页打开「无可用代理时退回直连」。熔断的代理默认歇
-            120 分钟自动放回池子（实测被拦的出口 106-121 分钟自恢复），也可以在这里手动重置。
-            实测单个出口打 80-180 次就会被 Google 拦，所以扩容只能靠加出口。
-          </div>
+          <div class="body">并发、分钟和小时额度按出口分别计算。连续失败 5 次触发冷却。如果整轮只有空响应或超时，每个请求最多记一次，先等 5 分钟再试，失败后等待时间翻倍，最长不超过配置值。其他故障按完整冷却时间处理。</div>
         </details>
         <div class="table-scroll">
           <table>
@@ -1096,7 +1069,7 @@ const RT_GROUPS = [
     title: '代理与 cookie 的降级行为',
     fields: [
       { k: 'proxy_cooldown_min', label: '熔断冷却（分钟）', type: 'int', min: 0, max: 10080,
-        hint: '代理连续失败 5 次后歇多久再放回池子。实测被拦的出口 106-121 分钟自恢复，默认 120；0=不恢复，要去代理池页面手动重置' },
+        hint: '完整冷却默认 120 分钟。连续空响应或超时先等 5 分钟，再逐次翻倍至配置值。设为 0 后均须手动重置。' },
       { k: 'fallback_direct', label: '无可用代理时退回直连', type: 'bool',
         hint: '关：直接返回 429，本机 IP 不会暴露给上游（默认）。开：可用性优先，但上游会看到本机真实出口' },
       { k: 'strict_proxy_binding', label: '账号严格绑定出口', type: 'bool',
@@ -2389,10 +2362,16 @@ const I18N_EN = {
   '最近 24 小时': 'Last 24 hours',
   '最近 7 天': 'Last 7 days',
   '最近 30 天': 'Last 30 days',
-  '距离封禁红线': 'Distance to ban threshold',
+  '出口容量': 'Egress capacity',
+  '可接单': 'Ready', '可试用一次': 'One trial available', '试用中': 'Trial in progress',
+  '冷却中': 'Cooling down', '小时已满': 'Hourly limit', '分钟已满': 'Minute limit',
+  '并发已满': 'Concurrency limit', '需手动重置': 'Manual reset required',
+  '有余量': 'Available', '最早': 'Earliest',
+  '进度条显示滚动一小时内的本地用量。最早时间只考虑冷却和频率限制，届时仍需有并发空位及可用账号。冷却结束后先放行一个正常请求，成功后恢复并发。': 'The bar shows local usage over the last hour. The earliest time accounts for rate limits and cooldown only. A free slot and eligible account are still required. After cooldown, a single successful request restores normal concurrency.',
+  '并发、分钟和小时额度按出口分别计算。连续失败 5 次触发冷却。如果整轮只有空响应或超时，每个请求最多记一次，先等 5 分钟再试，失败后等待时间翻倍，最长不超过配置值。其他故障按完整冷却时间处理。': 'Each proxy has its own concurrency, minute and hour limits. Five consecutive failures trigger cooldown. For empty replies and timeouts only, each request counts once. Recovery starts after five minutes and the delay doubles on each failed trial, up to the configured limit. Other faults use the full cooldown.',
   '刷新': 'Refresh',
   '还没有任何请求经过': 'No requests have passed through yet',
-  '这条线是怎么来的': 'Where this line comes from',
+  '怎样判断出口能否接单': 'When can an egress accept work?',
   '连通性诊断': 'Connectivity test',
   '测试一次': 'Test once',
   '自动选择（按调度规则）': 'Auto-select (by scheduling rules)',
@@ -2542,8 +2521,8 @@ const I18N_EN = {
   '新协议（processSession）': 'New protocol (processSession)',
   '对话改走网页新版用的 processSession（WebChannel）接口，而不是老的 StreamGenerate。后端是同一个，只换传输方式；老接口目前仍正常，老接口出问题时再打开。多轮续接仍走老接口；扩展思考在新协议上暂时不生效（回报普通档）。默认关':
     'Sends chats through processSession (WebChannel), the interface the current web app uses, instead of the legacy StreamGenerate. Same backend, different transport. The legacy interface still works; turn this on if it breaks. Multi-turn resume still uses the legacy interface, and extended thinking does not take effect on the new protocol yet (the normal tier is reported). Off by default',
-  '代理连续失败 5 次后歇多久再放回池子。实测被拦的出口 106-121 分钟自恢复，默认 120；0=不恢复，要去代理池页面手动重置':
-    'How long a proxy rests before returning to the pool after 5 consecutive failures. Blocked egresses were measured to self-recover in 106-121 minutes, so the default is 120. 0 = no auto-recovery, reset manually on the Proxy Pool page',
+  '完整冷却默认 120 分钟。连续空响应或超时先等 5 分钟，再逐次翻倍至配置值。设为 0 后均须手动重置。':
+    'Default cooldown is 120 minutes. For empty replies or timeouts, start at 5 minutes and double up to this limit. Zero requires manual reset for all failures.',
   '关：直接返回 429，本机 IP 不会暴露给上游（默认）。开：可用性优先，但上游会看到本机真实出口':
     'Off: return 429 directly, the host IP is never exposed to upstream (default). On: availability first, but upstream sees the host real egress',
   '关：直接报错，能立刻发现该换号了（默认）。开：继续跑，但要登录的模型会被静默降级成 3.5 Flash-Lite、思考链消失，客户端看不出来':
@@ -2643,8 +2622,6 @@ const I18N_EN = {
   '正常': 'Healthy',
   '疑似失效': 'Suspected dead',
   '（未命名）': '(Unnamed)',
-  '已越过红线，随时可能被拦': 'Crossed red line, may be blocked at any time',
-  '本小时还没有请求': 'No requests in this hour',
   '鉴权在失败，多半 cookie 过期了，建议用 Firefox 重新导出': 'Auth is failing, cookie likely expired; re-export with Firefox is recommended',
   '还没成功用过，点「检测」确认': 'Not used successfully yet; click "Check" to verify',
   '这些号鉴权在失败，多半 cookie 过期了，建议用 Firefox 重新导出': 'Auth is failing for these accounts, cookie likely expired; re-export with Firefox is recommended',
@@ -2748,12 +2725,6 @@ const I18N_EN = {
   '作者': 'Author',
 };
 const I18N_HTML_EN = {
-  '实测单个出口打 <b>80-180 次</b>后会被 Google 重定向到 <code>sorry/index</code>， 轨道取的是这个区间的<b>下沿</b>。区间这么宽是因为它主要由连接策略和出口质量 决定：同样并发 10，复用连接池能打到 172/177，每次新建连接只有 106/109； 静态 IP 上到过 188。<br><br> <b>它不是一条硬线。</b>节奏才是关键 —— 10 次/分钟平缓地打，连打 800 次、 跨 110 分钟一次没被拦。所以这条轨道是保守参考，不是"到了就会挂"。<br><br> 被拦之后是硬拦（封后 20 分钟内 60 次探测 0 成功），106-121 分钟自动恢复。 红竖线是本地 RPH 限额的位置，超了直接返回 429 而不去消耗 Google 配额。 要放大产能就在「代理池」加代理，每个代理是独立 slot。':
-    'Testing showed a single egress gets redirected to <code>sorry/index</code> by Google after <b>80-180 requests</b>; the track uses the <b>lower bound</b> of this range. This wide window is largely determined by connection strategy and egress quality: with concurrency 10, connection pool reuse reaches 172/177, while new connections each time yield only 106/109; static IPs reached 188.<br><br> <b>It is not a hard line.</b> Pacing is key — at a steady 10 requests/min, 800 consecutive requests over 110 minutes were never blocked. Thus this track is a conservative reference, not a cliff edge.<br><br> Once blocked, it is a hard block (0/60 probes succeeded within 20 min post-ban), recovering automatically in 106-121 min. The red vertical bar marks the local RPH limit, returning 429 directly once exceeded without exhausting Google quota. To scale capacity, add proxies in the Proxy Pool — each proxy acts as an independent slot.',
-
-  '每个代理享有独立的并发 / RPM / RPH 配额，<b>配越多代理，总容量线性放大</b>。 请求会自动找有空位的代理，都满则返回 HTTP 429。失败 5 次自动熔断， 「重置」可手动恢复。<br><br> 注意：配了至少一个代理后<b>默认不会再退回直连</b>，避免代理满了把主机 IP 也打爆； 要可用性优先可以在「设置」页打开「无可用代理时退回直连」。熔断的代理默认歇 120 分钟自动放回池子（实测被拦的出口 106-121 分钟自恢复），也可以在这里手动重置。 实测单个出口打 80-180 次就会被 Google 拦，所以扩容只能靠加出口。':
-    'Each proxy has its own independent concurrency / RPM / RPH quota; <b>the more proxies configured, the more total capacity scales linearly</b>. Requests automatically route to an available proxy, returning HTTP 429 if all are full. 5 consecutive failures trigger an automatic circuit breaker; "Reset" restores manually.<br><br> Note: once at least one proxy is configured, requests <b>no longer fall back to direct by default</b> to prevent host IP burnout when proxies saturate. If availability is preferred, enable "Fall back to direct when no proxy is available" in Settings. Tripped proxies rest for 120 minutes before returning to the pool (blocked egresses measured 106-121 min to recover), or can be reset manually here. Testing showed single egresses get blocked by Google after 80-180 requests, so scaling capacity requires adding egresses.',
-
   '粘贴 gemini.google.com 下的<b>完整 cookie 串</b>（至少含 SID / HSID / SSID / APISID / SAPISID / __Secure-1PSID / __Secure-1PSIDTS）。请求时按<b>最久未用优先</b>自动轮转挑一个 启用的账号，媒体生成有每账号 10/天 的配额，配越多号总容量越大。<br><br> 凭证保存后<b>不再回传浏览器</b>，列表只显示脱敏摘要（cookie 数 / 关键项 / SAPISID 末 4 位 / 失败次数）。缺 <code>__Secure-1PSIDTS</code> 的号会标黄， 首次保活会尝试向 Google 补发；若反复失败请用 <b>Firefox</b> 重新导出 （Chrome 新版本的设备绑定会话续不了）。':
     'Paste the <b>full cookie string</b> from gemini.google.com (must include at least SID / HSID / SSID / APISID / SAPISID / __Secure-1PSID / __Secure-1PSIDTS). Requests rotate among enabled accounts using <b>least-recently-used first</b>. Media generation has a quota of 10/day per account; configuring more accounts increases overall capacity.<br><br> Credentials are <b>never sent back to the browser</b> once saved; the list displays only sanitized summaries (cookie count / key items / last 4 digits of SAPISID / failure count). Accounts missing <code>__Secure-1PSIDTS</code> are highlighted in yellow and the first keepalive attempts to mint one with Google; if repeated failures occur, re-export using <b>Firefox</b> (recent Chrome versions use device-bound sessions that cannot be renewed).',
 
@@ -2822,12 +2793,7 @@ const I18N_PATTERNS = [
   [/^错误分类（近\s*(\d+)h）$/, 'Error breakdown (last $1h)'],
   [/^(\d+)\/(\d+)\s*项$/, '$1/$2 items'],
   [/^(\d+)\s*疑似失效$/, '$1 suspected dead'],
-  [/还能再打约\s*(\d+)\s*次/g, '~$1 requests remaining'],
-  [/接近红线，只剩约\s*(\d+)\s*次/g, 'Near red line, ~$1 requests remaining'],
-  [/本小时还没有请求/g, 'No requests in this hour'],
-  [/已越过红线，随时可能被拦/g, 'Crossed red line, may be blocked at any time'],
   [/并发\s*(\S+)\s*·\s*RPM\s*(\S+)\s*·\s*RPH\s*(\S+)/g, 'Inflight $1 · RPM $2 · RPH $3'],
-  [/^本地 RPH 限额\s*(\d+)$/, 'Local RPH limit $1'],
   [/^共\s*(\d+)\s*个 cookie，关键项：(.*)$/, '$1 cookies total, key items: $2'],
   [/^代理:\s*(.+)$/, 'Proxy: $1'],
   [/^代理 #(\d+)$/, 'Proxy #$1'],

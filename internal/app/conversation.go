@@ -291,7 +291,7 @@ func streamGenerateConv(prompt string, mc ModelConfig, conv *convState,
 	}
 	defer releaseSlot(p.ID)
 	proxyURL := p.URL
-	pickedOK := p.ID > 0
+	attempts := proxyAttempts{proxy: p}
 
 	// 首轮定出口；续接沿用会话原出口（acquireSlot 已优先，但拿不到原出口时只能换，
 	// 换了续接大概率失败，靠调用方回退到全量重发兜底）。
@@ -413,7 +413,7 @@ func streamGenerateConv(prompt string, mc ModelConfig, conv *convState,
 
 	t0 := time.Now()
 	var lastErr error
-	for attempt := 0; attempt < rtCfg().RetryAttempts; attempt++ {
+	for attempt, limit := 0, attempts.limit(); attempt < limit; attempt++ {
 		statusCode, raw, ttfb, setCookie, err := doGeminiRequest(endpoint, body, geminiHeaders, proxyURL, lineCB)
 		if len(setCookie) > 0 && conv.cookie != "" {
 			if merged := mergeSetCookie(conv.cookie, setCookie); merged != conv.cookie {
@@ -435,10 +435,7 @@ func streamGenerateConv(prompt string, mc ModelConfig, conv *convState,
 			} else {
 				lastErr = fmt.Errorf("upstream HTTP %d: %s", statusCode, truncate(string(raw), 160))
 			}
-			// 出错话术跟出口无关，不记进代理健康度
-			if pickedOK && !errors.Is(err, errUpstreamFailureReply) {
-				recordProxyResult(p.ID, false, lastErr.Error())
-			}
+			attempts.failed(statusCode, err, lastErr)
 			if tracker.emitted != "" || rtracker.emitted != "" {
 				break
 			}
@@ -446,9 +443,9 @@ func streamGenerateConv(prompt string, mc ModelConfig, conv *convState,
 				logf("上游超时，retry_on_timeout 关着，不再重试: %v", err)
 				break
 			}
-			if attempt < rtCfg().RetryAttempts-1 {
+			if attempt < limit-1 {
 				if errors.Is(err, errUpstreamFailureReply) {
-					logf("retry %d/%d: %v", attempt+1, rtCfg().RetryAttempts, err)
+					logf("retry %d/%d: %v", attempt+1, limit, err)
 				}
 				time.Sleep(time.Duration(rtCfg().RetryDelaySec) * time.Second)
 			}
@@ -460,8 +457,8 @@ func streamGenerateConv(prompt string, mc ModelConfig, conv *convState,
 			if tracker.emitted != "" || rtracker.emitted != "" {
 				break
 			}
-			if attempt < rtCfg().RetryAttempts-1 {
-				logf("retry %d/%d: %v", attempt+1, rtCfg().RetryAttempts, lastErr)
+			if attempt < limit-1 {
+				logf("retry %d/%d: %v", attempt+1, limit, lastErr)
 				time.Sleep(time.Duration(rtCfg().RetryDelaySec) * time.Second)
 			}
 			continue
@@ -479,9 +476,7 @@ func streamGenerateConv(prompt string, mc ModelConfig, conv *convState,
 		}
 		conv.tok26 = tok26 // 每轮更新（可能为空）
 		conv.turn++
-		if pickedOK {
-			recordProxyResult(p.ID, true, "")
-		}
+		recordProxyResult(p, nil, false)
 		result := &StreamResult{
 			Emitted:          tracker.emitted,
 			EmittedReasoning: rtracker.emitted,
@@ -497,6 +492,7 @@ func streamGenerateConv(prompt string, mc ModelConfig, conv *convState,
 		fetchUnrequestedMedia(mc, result, conv.cookie, conv.sapisid, xsrf, proxyURL, conv.authuser)
 		return result, nil
 	}
+	attempts.finishFailure()
 	return &StreamResult{ProxyID: p.ID, ProxyName: p.Name, AccountID: conv.accountID}, lastErr
 }
 
